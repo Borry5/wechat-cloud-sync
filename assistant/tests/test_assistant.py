@@ -1,0 +1,158 @@
+"""Integration tests for local sync assistant against a real in-process wechat-mcp server."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "assistant"))
+sys.path.insert(0, str(ROOT / "server"))
+
+import config  # noqa: E402
+import server  # noqa: E402
+import sync_engine  # noqa: E402
+import wechat_local  # noqa: E402
+
+
+def _encode_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _make_packed_voicetrans(text: str) -> bytes:
+    inner_bytes = text.encode("utf-8")
+    sub = _encode_varint((2 << 3) | 2) + _encode_varint(len(inner_bytes)) + inner_bytes
+    return _encode_varint((5 << 3) | 2) + _encode_varint(len(sub)) + sub
+
+
+class TestAssistantEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        os.environ["WX_SYNC_HOME"] = str(self.base / "sync_home")
+
+        # Build synthetic decrypted WeChat 4.x folder
+        self.dec = self.base / "export" / "decrypted" / "wxid_owner_1234"
+        (self.dec / "contact").mkdir(parents=True)
+        (self.dec / "message").mkdir(parents=True)
+
+        cdb = sqlite3.connect(self.dec / "contact" / "contact.db")
+        cdb.execute("CREATE TABLE contact (username TEXT, remark TEXT, nick_name TEXT, alias TEXT)")
+        cdb.executemany(
+            "INSERT INTO contact VALUES (?, ?, ?, ?)",
+            [
+                ("wxid_alice", "Alice Remark", "AliceNick", ""),
+                ("12345@chatroom", "Test Group", "", ""),
+            ],
+        )
+        cdb.commit()
+        cdb.close()
+
+        mdb = sqlite3.connect(self.dec / "message" / "message_0.db")
+        mdb.execute("CREATE TABLE Name2Id (user_name TEXT)")
+        mdb.executemany("INSERT INTO Name2Id VALUES (?)", [("wxid_owner",), ("wxid_alice",), ("12345@chatroom",)])
+        t_alice = "Msg_" + hashlib.md5(b"wxid_alice").hexdigest()
+        t_grp = "Msg_" + hashlib.md5(b"12345@chatroom").hexdigest()
+        for tbl in (t_alice, t_grp):
+            mdb.execute(
+                f"CREATE TABLE [{tbl}] (local_id INT, server_id INT, local_type INT, real_sender_id INT, create_time INT, message_content TEXT, packed_info_data BLOB)"
+            )
+        mdb.executemany(
+            f"INSERT INTO [{t_alice}] VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 1001, 1, 1, 1735689600, "你好 Alice，我的密码是 TopSecret88，手机 13800138000", None),
+                (2, 1002, 34, 2, 1735689660, '<msg><voicemsg voicelength="4200"/></msg>', _make_packed_voicetrans("我们去广州喝早茶吧")),
+            ],
+        )
+        mdb.execute(
+            f"INSERT INTO [{t_grp}] VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (1, 2001, 1, 2, 1735689700, "wxid_alice:\n群消息不应被默认私聊同步", None),
+        )
+        mdb.commit()
+        mdb.close()
+
+        # Boot in-process server
+        self.admin_key = "sk-wx-a-integration-test-admin-key-999"
+        self.read_key = "sk-wx-r-integration-test-read-key-999"
+        self.state = server.AppState(self.base / "srv.db", self.base / "srv_media", admin_key=self.admin_key, read_key=self.read_key)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(self.state))
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+        cfg = config.default_config()
+        cfg["server"]["base_url"] = f"http://127.0.0.1:{self.port}"
+        cfg["server"]["admin_key"] = self.admin_key
+        cfg["local"]["export_home"] = str(self.base / "export")
+        cfg["local"]["decrypted_dir"] = str(self.dec)
+        self.cfg = cfg
+        config.save_config(cfg)
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.state.close()
+        os.environ.pop("WX_SYNC_HOME", None)
+        self.tmp.cleanup()
+
+    def test_preview_then_incremental_sync_and_mcp_query(self) -> None:
+        # Protobuf helper sanity
+        self.assertEqual(wechat_local.parse_packed_voicetrans(_make_packed_voicetrans("测试语音")), "测试语音")
+
+        # 1. Dry run
+        prev = sync_engine.run_sync(self.cfg, dry_run=True)
+        self.assertTrue(prev["ok"])
+        self.assertEqual(prev["messages_scanned"], 2)  # group excluded by default
+        self.assertEqual(prev["voice_transcripts_included"], 1)
+        self.assertGreaterEqual(prev["redaction_hits"].get("phone", 0), 1)
+        self.assertGreaterEqual(prev["redaction_hits"].get("password", 0), 1)
+
+        # 2. First sync
+        res = sync_engine.run_sync(self.cfg, dry_run=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["inserted"], 2)
+
+        # 3. Second sync (cursor skips already synced older msgs; same ts msg skipped idempotently)
+        res2 = sync_engine.run_sync(self.cfg, dry_run=False)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["inserted"], 0)
+
+        # 4. Query via MCP read key
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/mcp",
+            data=json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "chat_search", "arguments": {"keyword": "早茶"}},
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.read_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        sc = payload["result"]["structuredContent"]
+        self.assertEqual(sc["count"], 1)
+        self.assertEqual(sc["items"][0]["voice_transcript"], "我们去广州喝早茶吧")
+        self.assertEqual(sc["items"][0]["voice_source"], "wechat_packed")
+
+
+if __name__ == "__main__":
+    unittest.main()

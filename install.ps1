@@ -1,0 +1,61 @@
+param(
+    [string]$Repo = "Borry5/wechat-cloud-sync",
+    [string]$InstallDir = "$env:LOCALAPPDATA\WeChatCloudSyncApp"
+)
+
+$ErrorActionPreference = "Stop"
+
+Write-Host "==> [1/4] Checking prerequisites (Python 3.10+, git)..."
+$Py = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $Py) { $Py = (Get-Command py -ErrorAction SilentlyContinue).Source }
+if (-not $Py) { throw "Python 3.10+ not found on PATH. Install from https://www.python.org/downloads/ and check 'Add to PATH'." }
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "git is required. Install Git for Windows first." }
+
+Write-Host "==> [2/4] Downloading/updating $Repo -> $InstallDir..."
+$Parent = Split-Path -Parent $InstallDir
+if (-not (Test-Path $Parent)) { New-Item -ItemType Directory -Force -Path $Parent | Out-Null }
+if (Test-Path "$InstallDir\.git") {
+    git -C $InstallDir pull --ff-only
+} else {
+    if ((Get-Command gh -ErrorAction SilentlyContinue) -and (gh auth status 2>$null)) {
+        gh repo clone $Repo $InstallDir
+    } else {
+        git clone "git@github.com:$Repo.git" $InstallDir
+    }
+}
+
+Write-Host "==> [3/4] Setting up Python virtual environment (zstandard + jieba)..."
+$VenvDir = "$InstallDir\.venv"
+$VenvPy = "$VenvDir\Scripts\python.exe"
+if (-not (Test-Path $VenvPy)) {
+    & $Py -m venv $VenvDir
+}
+try {
+    & $VenvPy -m pip install --upgrade pip | Out-Null
+    & $VenvPy -m pip install zstandard jieba
+} catch {
+    Write-Warning "Optional pip install failed; pure-stdlib fallback remains usable."
+}
+
+Write-Host "==> [4/4] Creating Desktop shortcut..."
+$LauncherBat = "$InstallDir\launch.bat"
+@"
+@echo off
+chcp 65001 >nul
+"$VenvPy" "$InstallDir\assistant\cli.py" ui
+pause
+"@ | Set-Content -Path $LauncherBat -Encoding ASCII
+
+$Wsh = New-Object -ComObject WScript.Shell
+$Desktop = [Environment]::GetFolderPath("Desktop")
+$Shortcut = $Wsh.CreateShortcut((Join-Path $Desktop "WeChatCloudSync.lnk"))
+$Shortcut.TargetPath = $LauncherBat
+$Shortcut.WorkingDirectory = $InstallDir
+$Shortcut.Description = "WeChat Cloud Sync & MCP Local Assistant"
+$Shortcut.Save()
+
+Write-Host ""
+Write-Host "Install complete!"
+Write-Host "  Desktop shortcut: $Desktop\WeChatCloudSync.lnk"
+Write-Host "  CLI start:        $VenvPy $InstallDir\assistant\cli.py ui"
+Write-Host "  Daily prompt:     $VenvPy $InstallDir\assistant\cli.py schedule-install --time 21:30"

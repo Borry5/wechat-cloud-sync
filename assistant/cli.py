@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Cross-platform CLI entrypoint for WeChat Cloud Sync Assistant."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import config  # noqa: E402
+import scheduler  # noqa: E402
+import server_control  # noqa: E402
+import sync_engine  # noqa: E402
+import voice_stt  # noqa: E402
+import web_ui  # noqa: E402
+import wechat_local  # noqa: E402
+
+
+def _print_json(data: object) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="WeChat Cloud Sync & MCP Local Assistant")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ui = sub.add_parser("ui", help="Launch local Web Console (127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8799)
+    p_ui.add_argument("--no-open", action="store_true")
+
+    p_prev = sub.add_parser("preview", help="Dry-run scan and redaction preview (uploads nothing)")
+    p_prev.add_argument("--full", action="store_true")
+    p_prev.add_argument("--limit", type=int, default=0)
+
+    p_sync = sub.add_parser("sync", help="Run incremental desensitized sync to cloud server")
+    p_sync.add_argument("--full", action="store_true")
+    p_sync.add_argument("--limit", type=int, default=0)
+
+    sub.add_parser("status", help="Show local & cloud status")
+
+    p_dec = sub.add_parser("decrypt", help="Explicitly refresh decrypted DB (anti-ban opt-in)")
+    p_dec.add_argument("--capture-key", action="store_true")
+
+    p_tr = sub.add_parser("transcribe", help="Batch offline Whisper transcription for an export dir")
+    p_tr.add_argument("export_dir", type=Path)
+    p_tr.add_argument("--limit", type=int, default=0)
+
+    p_ctl = sub.add_parser("control", help="Remote server control operations")
+    p_ctl.add_argument("action", choices=["status", "keys", "create-key", "revoke-key", "apply-redaction", "delete-session", "delete-range", "delete-media", "wipe-all"])
+    p_ctl.add_argument("--label", default="mcp-key")
+    p_ctl.add_argument("--key-id", default="")
+    p_ctl.add_argument("--session-id", default="")
+    p_ctl.add_argument("--from-day", default="")
+    p_ctl.add_argument("--to-day", default="")
+    p_ctl.add_argument("--confirm", default="")
+
+    sub.add_parser("prompt-daily", help="Show daily OS confirmation dialog")
+
+    p_si = sub.add_parser("schedule-install", help="Install daily OS prompt")
+    p_si.add_argument("--time", default="21:30")
+
+    sub.add_parser("schedule-remove", help="Remove daily OS prompt")
+
+    args = ap.parse_args()
+    cfg = config.load_config()
+
+    if args.cmd == "ui":
+        return web_ui.serve_ui(port=args.port, open_browser=not args.no_open)
+    if args.cmd == "preview":
+        _print_json(sync_engine.run_sync(cfg, dry_run=True, full_rescan=args.full, max_messages=args.limit))
+        return 0
+    if args.cmd == "sync":
+        res = sync_engine.run_sync(cfg, dry_run=False, full_rescan=args.full, max_messages=args.limit)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "status":
+        dec = wechat_local.find_decrypted_dir(cfg)
+        out = {"local_decrypted_dir": str(dec) if dec else None, "stt": voice_stt.stt_status(cfg)}
+        if cfg["server"].get("base_url") and cfg["server"].get("admin_key"):
+            try:
+                out["server"] = server_control.ServerClient(cfg).status()
+            except Exception as exc:
+                out["server_error"] = str(exc)
+        _print_json(out)
+        return 0
+    if args.cmd == "decrypt":
+        res = wechat_local.run_decrypt_pipeline(cfg, allow_key_capture=args.capture_key)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "transcribe":
+        res = voice_stt.transcribe_export_dir(args.export_dir, cfg, limit=args.limit)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "control":
+        cli = server_control.ServerClient(cfg)
+        if args.action == "status":
+            _print_json(cli.status())
+        elif args.action == "keys":
+            _print_json(cli.list_keys())
+        elif args.action == "create-key":
+            _print_json(cli.create_key(args.label, ["read"]))
+        elif args.action == "revoke-key":
+            _print_json(cli.revoke_key(args.key_id))
+        elif args.action == "apply-redaction":
+            _print_json(cli.apply_redaction(cfg.get("redaction")))
+        elif args.action == "delete-session":
+            _print_json(cli.delete_session(args.session_id))
+        elif args.action == "delete-range":
+            _print_json(cli.delete_range(args.from_day, args.to_day, args.session_id))
+        elif args.action == "delete-media":
+            _print_json(cli.delete_media())
+        elif args.action == "wipe-all":
+            _print_json(cli.wipe_all(args.confirm))
+        return 0
+    if args.cmd == "prompt-daily":
+        choice = scheduler.prompt_user_interactive(cfg)
+        if choice == "sync":
+            res = sync_engine.run_sync(cfg, dry_run=False)
+            _print_json(res)
+            return 0 if res.get("ok") else 1
+        if choice == "ui":
+            return web_ui.serve_ui(open_browser=True)
+        print("用户已跳过本次同步")
+        return 0
+    if args.cmd == "schedule-install":
+        _print_json(scheduler.install_daily_prompt(args.time))
+        return 0
+    if args.cmd == "schedule-remove":
+        _print_json(scheduler.remove_daily_prompt())
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

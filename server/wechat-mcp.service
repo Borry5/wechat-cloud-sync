@@ -1,0 +1,26 @@
+[Unit]
+Description=WeChat Cloud Sync & Read-Only MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wechat-mcp
+Group=wechat-mcp
+StateDirectory=wechat-mcp
+EnvironmentFile=/etc/wechat-mcp.env
+Environment=WX_MCP_HOST=127.0.0.1
+Environment=WX_MCP_PORT=8788
+Environment=WX_MCP_STATE_DIR=/var/lib/wechat-mcp
+ExecStart=/usr/bin/python3 /opt/wechat-mcp/server.py
+Restart=on-failure
+RestartSec=3
+MemoryMax=256M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/wechat-mcp
+
+[Install]
+WantedBy=multi-user.target

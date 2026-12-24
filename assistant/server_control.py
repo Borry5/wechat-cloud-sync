@@ -1,0 +1,125 @@
+"""HTTPS client for wechat-mcp server ingest & remote control APIs."""
+
+from __future__ import annotations
+
+import base64
+import json
+import ssl
+import urllib.error
+import urllib.request
+from typing import Any
+
+
+class ServerClientError(Exception):
+    def __init__(self, message: str, status: int = 0, code: str = "") -> None:
+        self.status = status
+        self.code = code
+        super().__init__(message)
+
+
+class ServerClient:
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        srv = cfg.get("server") or {}
+        self.base_url = str(srv.get("base_url") or "").rstrip("/")
+        self.admin_key = str(srv.get("admin_key") or "").strip()
+        self.timeout = max(5, int(srv.get("timeout_sec") or 30))
+        self.verify_tls = bool(srv.get("verify_tls", True))
+
+    def _ssl_ctx(self) -> ssl.SSLContext | None:
+        if not self.base_url.startswith("https://"):
+            return None
+        if self.verify_tls:
+            return ssl.create_default_context()
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    def request(self, method: str, path: str, body: dict[str, Any] | None = None, *, auth_required: bool = True) -> dict[str, Any]:
+        if not self.base_url:
+            raise ServerClientError("请先在高级设置里填写服务器地址")
+        url = self.base_url + path
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if auth_required:
+            if not self.admin_key:
+                raise ServerClientError("请先在高级设置里填写管理员/写入 Key (sk-wx-a-...)")
+            headers["Authorization"] = f"Bearer {self.admin_key}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl_ctx()) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            detail = ""
+            code = ""
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                code = str(parsed.get("error") or "")
+                detail = str(parsed.get("message") or code)
+            except Exception:
+                detail = raw.decode("utf-8", "ignore")[:200]
+            raise ServerClientError(f"HTTP {exc.code}: {detail or exc.reason}", status=exc.code, code=code) from exc
+        except urllib.error.URLError as exc:
+            raise ServerClientError(f"无法连接服务器: {exc.reason}") from exc
+
+    def health(self) -> dict[str, Any]:
+        return self.request("GET", "/health", auth_required=False)
+
+    def status(self) -> dict[str, Any]:
+        return self.request("GET", "/control/status")
+
+    def list_keys(self) -> dict[str, Any]:
+        return self.request("GET", "/control/keys")
+
+    def create_key(self, label: str, scopes: list[str] | None = None, ttl_days: int = 0) -> dict[str, Any]:
+        return self.request("POST", "/control/keys", {"label": label, "scopes": scopes or ["read"], "ttl_days": ttl_days})
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        return self.request("POST", "/control/keys/revoke", {"key_id": key_id})
+
+    def get_audit(self) -> dict[str, Any]:
+        return self.request("GET", "/control/audit")
+
+    def set_redaction(self, policy: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/control/redaction", {"policy": policy})
+
+    def apply_redaction(self, policy: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.request("POST", "/control/redaction/apply", {"policy": policy} if policy else {})
+
+    def set_media_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/control/media/settings", settings)
+
+    def delete_session(self, session_id: str) -> dict[str, Any]:
+        return self.request("POST", "/control/delete/session", {"session_id": session_id})
+
+    def delete_range(self, from_day: str, to_day: str, session_id: str = "") -> dict[str, Any]:
+        return self.request("POST", "/control/delete/range", {"from_day": from_day, "to_day": to_day, "session_id": session_id})
+
+    def delete_media(self) -> dict[str, Any]:
+        return self.request("POST", "/control/delete/media", {})
+
+    def wipe_all(self, confirm: str) -> dict[str, Any]:
+        return self.request("POST", "/control/delete/all", {"confirm": confirm})
+
+    def upload_batch(self, session: dict[str, Any] | None, items: list[dict[str, Any]], enforce_server_redaction: bool, source_host: str) -> dict[str, Any]:
+        return self.request("POST", "/ingest/batch", {
+            "session": session,
+            "items": items,
+            "enforce_server_redaction": enforce_server_redaction,
+            "source_host": source_host,
+        })
+
+    def upload_media(self, data: bytes, *, session_id: str, msg_uid: str, kind: str, filename: str, mime: str) -> dict[str, Any]:
+        return self.request("POST", "/ingest/media", {
+            "session_id": session_id,
+            "msg_uid": msg_uid,
+            "kind": kind,
+            "filename": filename,
+            "mime": mime,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+        })
