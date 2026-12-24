@@ -69,6 +69,7 @@ def default_config() -> dict[str, Any]:
         "server": {
             "base_url": "",
             "admin_key": "",
+            "comm_key": "",
             "read_key_hint": "",
             "verify_tls": True,
             "timeout_sec": 30,
@@ -199,6 +200,10 @@ def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
     view["server"]["has_admin_key"] = bool(ak)
     view["server"]["admin_key_masked"] = (ak[:10] + "…" + ak[-4:]) if len(ak) > 16 else ("***" if ak else "")
     view["server"]["admin_key"] = ""
+    ck = str(view["server"].get("comm_key") or "")
+    view["server"]["has_comm_key"] = bool(ck)
+    view["server"]["comm_key_masked"] = (ck[:10] + "…" + ck[-4:]) if len(ck) > 16 else ("***" if ck else "")
+    view["server"]["comm_key"] = ""
     kh = str(view["local"].get("key_hex") or "")
     view["local"]["has_key_hex"] = bool(kh)
     view["local"]["key_hex"] = ""

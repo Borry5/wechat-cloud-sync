@@ -97,7 +97,7 @@ REMOTE_RB
   exit 0
 fi
 
-PY_FILES=(server.py db.py auth.py redaction.py mcp_gateway.py mcp_tools.py)
+PY_FILES=(server.py db.py auth.py redaction.py mcp_gateway.py mcp_tools.py oauth.py panel_auth.py)
 echo "=== 1/5 Local py_compile ==="
 "$PYTHON_LOCAL" -m py_compile "${PY_FILES[@]/#/$ROOT_DIR/}"
 
@@ -195,14 +195,33 @@ else:
     anchor = "\thandle /api/compression-reports* {\n\t\treverse_proxy 127.0.0.1:8787\n\t}\n"
     insert = (
         anchor
+        + "\thandle /.well-known/oauth-protected-resource/wx-mcp* {\n"
+        + "\t\treverse_proxy 127.0.0.1:8788\n"
+        + "\t}\n"
         + "\thandle_path /wx-mcp/* {\n"
         + "\t\treverse_proxy 127.0.0.1:8788 {\n"
         + "\t\t\tflush_interval -1\n"
         + "\t\t}\n"
         + "\t}\n"
+        + "\thandle /wx-admin* {\n"
+        + "\t\troot * /var/www/borryapp\n"
+        + "\t\ttry_files {path} /wx-admin/index.html\n"
+        + "\t\tfile_server\n"
+        + "\t}\n"
     )
     assert anchor in txt, "anchor not found in Caddyfile"
     txt = txt.replace(anchor, insert, 1)
+if "handle /wx-admin*" not in txt:
+    wx_anchor = "\thandle_path /wx-mcp/* {\n\t\treverse_proxy 127.0.0.1:8788 {\n\t\t\tflush_interval -1\n\t\t}\n\t}\n"
+    if wx_anchor in txt:
+        txt = txt.replace(
+            wx_anchor,
+            "\thandle /.well-known/oauth-protected-resource/wx-mcp* {\n\t\treverse_proxy 127.0.0.1:8788\n\t}\n"
+            + wx_anchor
+            + "\thandle /wx-admin* {\n\t\troot * /var/www/borryapp\n\t\ttry_files {path} /wx-admin/index.html\n\t\tfile_server\n\t}\n",
+            1,
+        )
+        print("Added /.well-known/oauth-protected-resource/wx-mcp* and /wx-admin* routes")
     # Strip query tokens from Caddy JSON access logs
     log_anchor = "\t\t\t\trequest>headers>Cookie delete\n"
     log_insert = (

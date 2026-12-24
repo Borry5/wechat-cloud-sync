@@ -9,10 +9,11 @@ from typing import Any
 
 import auth
 import mcp_tools
+import oauth
 
 SERVER_NAME = "wechat-mcp"
 SERVER_TITLE = "微信聊天记录 MCP"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.2.0"
 SUPPORTED_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18")
 DEFAULT_VERSION = SUPPORTED_VERSIONS[0]
 TOKEN_QUERY_KEYS = ("key", "token", "api_key", "apikey")
@@ -89,11 +90,23 @@ def handle_request(
     moment = int(time.time()) if now is None else now
     headers = dict(CORS_HEADERS)
     token = extract_token(authorization, api_key, url_token)
+    is_oauth = False
     try:
-        ctx = auth.authenticate(conn, token, "read", now=moment)
+        if token and token.startswith(oauth.ACCESS_TOKEN_PREFIX):
+            ctx = oauth.authenticate_access_token(conn, token, now=moment)
+            is_oauth = True
+        else:
+            ctx = auth.authenticate(conn, token, "read", now=moment)
     except auth.AuthError as exc:
-        headers["WWW-Authenticate"] = f'Bearer realm="wechat-mcp", error="{exc.code}"'
+        meta_url = oauth.resource_metadata_url()
+        headers["WWW-Authenticate"] = f'Bearer realm="wechat-mcp", resource_metadata="{meta_url}", error="{exc.code}"'
         return exc.status, {"error": exc.code}, headers
+
+    def _touch() -> None:
+        if is_oauth:
+            oauth.touch_token(conn, ctx["key_id"], now=moment)
+        else:
+            auth.touch_key(conn, ctx["key_id"], now=moment)
 
     allowed, retry_after = auth.limiter.check(ctx["key_id"], "mcp", now=moment)
     if not allowed:
@@ -124,7 +137,7 @@ def handle_request(
         _purge_sessions(time.time())
         headers["Mcp-Session-Id"] = new_sid
         headers["MCP-Protocol-Version"] = version
-        auth.touch_key(conn, ctx["key_id"], now=moment)
+        _touch()
         return 200, _rpc_result(req_id, {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
@@ -139,7 +152,7 @@ def handle_request(
         return 200, _rpc_result(req_id, {}), headers
 
     if method == "tools/list":
-        auth.touch_key(conn, ctx["key_id"], now=moment)
+        _touch()
         return 200, _rpc_result(req_id, {"tools": mcp_tools.definitions()}), headers
 
     if method == "tools/call":
@@ -185,7 +198,7 @@ def handle_request(
         auth.record_audit(
             conn,
             key_id=ctx["key_id"],
-            channel="mcp",
+            channel="oauth" if is_oauth else "mcp",
             action=name,
             args=arguments if isinstance(arguments, dict) else None,
             result_count=cnt if isinstance(cnt, int) else None,
@@ -194,7 +207,7 @@ def handle_request(
             hashed_ip=hashed_ip,
             now=moment,
         )
-        auth.touch_key(conn, ctx["key_id"], now=moment)
+        _touch()
         return 200, _rpc_result(req_id, _tool_success(result)), headers
 
     return 200, _rpc_error(req_id, -32601, f"unsupported method: {method}"), headers

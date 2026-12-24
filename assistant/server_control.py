@@ -22,6 +22,7 @@ class ServerClient:
         srv = cfg.get("server") or {}
         self.base_url = str(srv.get("base_url") or "").rstrip("/")
         self.admin_key = str(srv.get("admin_key") or "").strip()
+        self.comm_key = str(srv.get("comm_key") or "").strip()
         self.timeout = max(5, int(srv.get("timeout_sec") or 30))
         self.verify_tls = bool(srv.get("verify_tls", True))
 
@@ -48,6 +49,8 @@ class ServerClient:
             if not self.admin_key:
                 raise ServerClientError("请先在高级设置里填写管理员/写入 Key (sk-wx-a-...)")
             headers["Authorization"] = f"Bearer {self.admin_key}"
+            if self.comm_key:
+                headers["X-Comm-Key"] = self.comm_key
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl_ctx()) as resp:
@@ -81,6 +84,33 @@ class ServerClient:
 
     def revoke_key(self, key_id: str) -> dict[str, Any]:
         return self.request("POST", "/control/keys/revoke", {"key_id": key_id})
+
+    def auth_bundle(self) -> dict[str, Any]:
+        return self.request("GET", "/control/auth-bundle")
+
+    def list_oauth_clients(self) -> dict[str, Any]:
+        return self.request("GET", "/control/oauth/clients")
+
+    def list_oauth_tokens(self) -> dict[str, Any]:
+        return self.request("GET", "/control/oauth/tokens")
+
+    def revoke_oauth_token(self, token_id: str) -> dict[str, Any]:
+        return self.request("POST", "/control/oauth/tokens/revoke", {"token_id": token_id})
+
+    def create_pair_code(self, label: str = "桌面助手配对") -> dict[str, Any]:
+        return self.request("POST", "/control/oauth/pair-code", {"label": label})
+
+    def list_comm_keys(self) -> dict[str, Any]:
+        return self.request("GET", "/control/comm-keys")
+
+    def create_comm_key(self, label: str, scope: str = "all", ttl_days: int = 0) -> dict[str, Any]:
+        return self.request("POST", "/control/comm-keys", {"label": label, "scope": scope, "ttl_days": ttl_days})
+
+    def revoke_comm_key(self, key_id: str) -> dict[str, Any]:
+        return self.request("POST", "/control/comm-keys/revoke", {"key_id": key_id})
+
+    def set_comm_key_policy(self, required: bool) -> dict[str, Any]:
+        return self.request("POST", "/control/comm-keys/policy", {"require_comm_key": required})
 
     def get_audit(self) -> dict[str, Any]:
         return self.request("GET", "/control/audit")

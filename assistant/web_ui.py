@@ -304,6 +304,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab active" data-t="overview">总览与同步</button>
+    <button class="tab" data-t="ai">AI 授权接入</button>
     <button class="tab" data-t="scope">范围与媒体</button>
     <button class="tab" data-t="redact">脱敏控制</button>
     <button class="tab" data-t="server">服务器远程控制</button>
@@ -415,6 +416,79 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <h3>脱敏前后抽样对比（仅本地预览）</h3>
           <div id="red-samples" style="max-height:220px;overflow:auto"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1.5 AI 授权接入（参考轻敲记账：Key / MCP URL / MCP.json / OAuth 2.1） -->
+  <div id="p-ai" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>🔑 生成只读 Key 并拼装接入配置</h2>
+        <div class="note">参考轻敲记账方案：所有授权方式仅限<strong>只读查询</strong>，AI 无法修改或删除云端聊天记录。</div>
+        <div style="display:grid;grid-template-columns:1.4fr 1fr;gap:8px;margin-top:8px">
+          <div><label>Key 备注名</label><input type="text" id="ai-key-label" placeholder="例：Cursor-Mac / Claude" /></div>
+          <div>
+            <label>有效期</label>
+            <select id="ai-key-ttl">
+              <option value="0">永久有效</option>
+              <option value="30">30 天</option>
+              <option value="90">90 天</option>
+              <option value="365">1 年</option>
+            </select>
+          </div>
+        </div>
+        <div class="btns">
+          <button class="btn pri" onclick="aiCreateKey()">✨ 创建只读 Key</button>
+          <button class="btn" onclick="openAdminPortal()">🌐 打开官网管理后台</button>
+        </div>
+        <label style="margin-top:12px">用于生成链接/JSON 的 Key（仅本机内存使用，不会回传）</label>
+        <div style="display:flex;gap:8px">
+          <input type="password" id="ai-key-input" placeholder="粘贴 sk-wx-r-... 或点击上方创建自动填入" oninput="renderAiSnippets()" />
+          <button class="btn sm" type="button" onclick="toggleAiKeyVis()">显示</button>
+          <button class="btn sm" type="button" onclick="clearAiKey()">清空</button>
+        </div>
+        <div class="note" id="ai-key-once" style="color:var(--warn);margin-top:6px"></div>
+
+        <label style="margin-top:12px">方式 1 · 专属 MCP URL（带 <code>?key=</code>，适合仅支持单链接输入框的 AI）</label>
+        <pre id="ai-out-url" style="max-height:70px">填入 Key 后自动生成…</pre>
+        <div class="btns"><button class="btn sm" onclick="copyTextEl('ai-out-url', 'MCP URL 已复制')">复制 MCP URL</button></div>
+
+        <label style="margin-top:12px">方式 2 · <code>MCP.json</code>（走 <code>Authorization: Bearer</code> 请求头，更安全）</label>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px">
+          <select id="ai-json-fmt" onchange="renderAiSnippets()" style="max-width:240px">
+            <option value="standard">通用 mcpServers (http)</option>
+            <option value="cursor">Cursor / Windsurf (streamableHttp)</option>
+            <option value="claude">Claude Desktop (mcp-remote 桥接)</option>
+          </select>
+          <button class="btn sm" onclick="copyTextEl('ai-out-json', 'MCP.json 已复制')">复制 JSON</button>
+          <button class="btn sm" onclick="downloadMcpJson()">下载 mcp.json</button>
+        </div>
+        <pre id="ai-out-json" style="max-height:175px">填入 Key 后自动生成…</pre>
+
+        <label style="margin-top:12px">方式 3 · 分离式服务地址 + Key</label>
+        <pre id="ai-out-ep" style="max-height:48px">请先连接服务器…</pre>
+        <div class="btns"><button class="btn sm" onclick="copyTextEl('ai-out-ep', '服务地址已复制')">复制服务地址</button></div>
+      </div>
+
+      <div class="card">
+        <h2>🔐 方式 4 · OAuth 2.1 免暴露长期 Key 授权</h2>
+        <div class="note">遵循 RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256。支持在授权页面输入 <strong>6 位一次性配对码</strong>（5 分钟有效）完成绑定，不用把长期 Key 贴进浏览器。</div>
+        <div class="btns">
+          <button class="btn pri" onclick="genPairCode()">🎲 生成 6 位配对码</button>
+          <button class="btn" onclick="refreshAuthCenter()">↻ 刷新授权列表</button>
+        </div>
+        <div id="pair-box" class="hide" style="margin-top:10px;background:var(--card3);border:1px solid var(--border2);border-radius:12px;padding:14px;text-align:center">
+          <div class="note">在 OAuth 授权页面填入此配对码：</div>
+          <div id="pair-code-val" style="font-size:32px;font-weight:800;letter-spacing:.22em;color:var(--accent);font-variant-numeric:tabular-nums;margin:4px 0">------</div>
+          <div class="note" id="pair-countdown">有效期 300 秒</div>
+        </div>
+        <label style="margin-top:12px">OAuth 2.1 发现与端点信息</label>
+        <pre id="ai-oauth-meta" style="max-height:135px">等待刷新…</pre>
+        <label style="margin-top:12px">已授权的 OAuth 令牌（支持一键吊销）</label>
+        <div id="ai-oauth-tokens" style="max-height:160px;overflow:auto"><span class="note">等待刷新…</span></div>
+        <label style="margin-top:12px">已登记的 API Keys（吊销将级联失效对应 OAuth 令牌）</label>
+        <div id="ai-keys-table" style="max-height:160px;overflow:auto"><span class="note">等待刷新…</span></div>
       </div>
     </div>
   </div>
@@ -585,6 +659,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label>管理员 / 写入 Key (sk-wx-a-...，留空保留已存密钥)</label>
           <input type="password" id="a-key" placeholder="sk-wx-a-..." />
           <div class="note" id="a-key-hint"></div>
+          <label>通信密钥 X-Comm-Key (wx_comm_...，可选，留空保留已存密钥)</label>
+          <input type="password" id="a-comm-key" placeholder="仅当服务端开启通信密钥强制校验时必填" />
+          <div class="note" id="a-comm-hint"></div>
           <label class="chk"><input type="checkbox" id="a-tls"> 校验证书 TLS（自签 IP 调试时可临时关闭）</label>
           <label class="chk"><input type="checkbox" id="a-sred"> 上传时允许服务器再次按策略兜底脱敏</label>
         </div>
@@ -711,6 +788,7 @@ function fillForm(cfg) {
   document.getElementById("sch-time").value = (cfg.schedule && cfg.schedule.prompt_time) || "21:30";
   document.getElementById("a-url").value = sv.base_url || "";
   document.getElementById("a-key-hint").textContent = sv.has_admin_key ? ("已保存 Key: " + sv.admin_key_masked) : "尚未配置 Admin Key";
+  document.getElementById("a-comm-hint").textContent = sv.has_comm_key ? ("已保存通信密钥: " + sv.comm_key_masked) : "未配置（若服务端未强制要求可留空）";
   document.getElementById("a-tls").checked = !!sv.verify_tls;
   document.getElementById("a-sred").checked = !!sv.enforce_server_redaction;
   document.getElementById("a-batch").value = sv.batch_size || 300;
@@ -726,6 +804,7 @@ function collectCfg() {
     server: {
       base_url: document.getElementById("a-url").value.trim(),
       admin_key: document.getElementById("a-key").value.trim(),
+      comm_key: document.getElementById("a-comm-key").value.trim(),
       verify_tls: document.getElementById("a-tls").checked,
       enforce_server_redaction: document.getElementById("a-sred").checked,
       batch_size: Number(document.getElementById("a-batch").value) || 300,
@@ -783,7 +862,7 @@ function collectCfg() {
 
 async function saveCfg() {
   const r = await api("/api/config", collectCfg());
-  if (r.ok) { fillForm(r.config); document.getElementById("a-key").value = ""; toast("配置已保存"); }
+  if (r.ok) { fillForm(r.config); document.getElementById("a-key").value = ""; document.getElementById("a-comm-key").value = ""; toast("配置已保存"); }
   else toast("保存失败: " + (r.error || ""));
 }
 
@@ -1025,6 +1104,7 @@ async function refreshStatus() {
     document.getElementById("srv-media-quota").value = (r.server_status.media_settings || {}).media_quota_mb || 1024;
     document.getElementById("srv-json").textContent = JSON.stringify(r.server_status, null, 2);
     document.getElementById("key-out").textContent = JSON.stringify(r.keys || [], null, 2);
+    refreshAuthCenter();
   } else {
     document.getElementById("k-srv").textContent = "未连接";
     document.getElementById("k-srv").className = "v warn";
@@ -1157,6 +1237,151 @@ async function removeSched() {
   toast("已取消每日提醒");
 }
 
+let _authBundle = null;
+let _pairTimer = null;
+
+function _mcpEndpoint() {
+  if (_authBundle && _authBundle.mcp_url) return _authBundle.mcp_url;
+  const base = ((CFG && CFG.server && CFG.server.base_url) || "").replace(/\/+$/, "");
+  return base ? (base + "/mcp") : "https://your-domain.example/wx-mcp/mcp";
+}
+
+function renderAiSnippets() {
+  const ep = _mcpEndpoint();
+  document.getElementById("ai-out-ep").textContent = ep;
+  const key = (document.getElementById("ai-key-input").value || "").trim();
+  if (!key) {
+    document.getElementById("ai-out-url").textContent = "填入 Key 后自动生成专属链接…";
+    document.getElementById("ai-out-json").textContent = "填入 Key 后自动生成 MCP.json…";
+    return;
+  }
+  document.getElementById("ai-out-url").textContent = ep + "?key=" + encodeURIComponent(key);
+  const fmt = document.getElementById("ai-json-fmt").value;
+  let obj;
+  if (fmt === "cursor") {
+    obj = { mcpServers: { wechat: { type: "streamableHttp", url: ep, headers: { Authorization: "Bearer " + key } } } };
+  } else if (fmt === "claude") {
+    obj = { mcpServers: { wechat: { command: "npx", args: ["-y", "mcp-remote", ep, "--header", "Authorization:${AUTH_HEADER}"], env: { AUTH_HEADER: "Bearer " + key } } } };
+  } else {
+    obj = { mcpServers: { wechat: { type: "http", url: ep, headers: { Authorization: "Bearer " + key } } } };
+  }
+  document.getElementById("ai-out-json").textContent = JSON.stringify(obj, null, 2);
+}
+
+function toggleAiKeyVis() {
+  const inp = document.getElementById("ai-key-input");
+  inp.type = inp.type === "password" ? "text" : "password";
+}
+
+function clearAiKey() {
+  document.getElementById("ai-key-input").value = "";
+  document.getElementById("ai-key-once").textContent = "";
+  renderAiSnippets();
+}
+
+function copyTextEl(id, msg) {
+  const txt = (document.getElementById(id).textContent || "").trim();
+  if (!txt || txt.startsWith("填入 Key")) return toast("请先生成或粘贴只读 Key");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast(msg));
+  } else toast("请手动选中文本复制");
+}
+
+function downloadMcpJson() {
+  const txt = (document.getElementById("ai-out-json").textContent || "").trim();
+  if (!txt || txt.startsWith("填入 Key")) return toast("请先生成或粘贴只读 Key");
+  const blob = new Blob([txt], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "mcp.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function openAdminPortal() {
+  const base = ((CFG && CFG.server && CFG.server.base_url) || "").replace(/\/+$/, "");
+  const target = base ? base.replace(/\/wx-mcp$/, "") + "/wx-admin/" : "https://borryapp.cn/wx-admin/";
+  window.location.href = target;
+}
+
+async function aiCreateKey() {
+  const label = (document.getElementById("ai-key-label").value || "").trim() || "ai-client";
+  const ttl = Number(document.getElementById("ai-key-ttl").value) || 0;
+  const r = await api("/api/control", { action: "create_key", label, ttl_days: ttl });
+  if (r && r.key && r.key.secret) {
+    document.getElementById("ai-key-input").value = r.key.secret;
+    document.getElementById("ai-key-once").textContent = "⚠️ 新 Key 仅显示本次，已自动填入下方生成器，请立即复制保存。";
+    renderAiSnippets();
+    refreshAuthCenter();
+    toast("只读 Key 已创建并填入");
+  } else {
+    toast("创建失败: " + (r.error || ""));
+  }
+}
+
+async function genPairCode() {
+  const r = await api("/api/control", { action: "create_pair_code", label: "桌面助手配对" });
+  if (!r || !r.pair_code) return toast("生成配对码失败: " + (r && r.error || ""));
+  document.getElementById("pair-box").classList.remove("hide");
+  document.getElementById("pair-code-val").textContent = r.pair_code;
+  let left = Number(r.expires_in || 300);
+  clearInterval(_pairTimer);
+  const tick = () => {
+    document.getElementById("pair-countdown").textContent = left > 0 ? (`剩余 ${left} 秒有效`) : "已过期，请重新生成";
+    if (left <= 0) clearInterval(_pairTimer);
+    left -= 1;
+  };
+  tick();
+  _pairTimer = setInterval(tick, 1000);
+  toast("6 位 OAuth 配对码已生成");
+}
+
+async function revokeKey(kid) {
+  if (!confirm("确认吊销该 Key？关联的 OAuth 令牌也会一并失效。")) return;
+  const r = await api("/api/control", { action: "revoke_key", key_id: kid });
+  toast(r.revoked ? "已吊销" : ("失败: " + (r.error || "")));
+  refreshAuthCenter();
+}
+
+async function revokeOAuthToken(tid) {
+  if (!confirm("确认吊销此 OAuth 授权令牌？")) return;
+  const r = await api("/api/control", { action: "revoke_oauth_token", token_id: tid });
+  toast(r.revoked ? "OAuth 令牌已吊销" : ("失败: " + (r.error || "")));
+  refreshAuthCenter();
+}
+
+async function refreshAuthCenter() {
+  try {
+    const r = await api("/api/auth-center");
+    if (!r || !r.ok) return;
+    _authBundle = r.bundle || null;
+    renderAiSnippets();
+    if (_authBundle) {
+      document.getElementById("ai-oauth-meta").textContent = JSON.stringify({
+        mcp_url: _authBundle.mcp_url,
+        protected_resource_metadata: _authBundle.protected_resource_metadata,
+        authorization_server_metadata: _authBundle.authorization_server_metadata,
+        authorization_endpoint: _authBundle.authorization_endpoint,
+        token_endpoint: _authBundle.token_endpoint,
+        registration_endpoint: _authBundle.registration_endpoint,
+        require_comm_key: _authBundle.require_comm_key,
+      }, null, 2);
+    }
+    const toks = r.oauth_tokens || [];
+    document.getElementById("ai-oauth-tokens").innerHTML = toks.length
+      ? `<table><thead><tr><th>客户端</th><th>调用</th><th>状态</th><th></th></tr></thead><tbody>` +
+        toks.map(t => `<tr><td>${esc(t.client_name)}</td><td>${Number(t.use_count || 0)}</td><td>${t.revoked_at ? "已吊销" : "有效"}</td><td>${t.revoked_at ? "" : `<button class="btn sm danger" onclick="revokeOAuthToken('${esc(t.token_id)}')">吊销</button>`}</td></tr>`).join("") +
+        `</tbody></table>`
+      : `<span class="note">暂无已授权 OAuth 令牌</span>`;
+    const ks = r.keys || [];
+    document.getElementById("ai-keys-table").innerHTML = ks.length
+      ? `<table><thead><tr><th>备注</th><th>末4位</th><th>权限</th><th>调用</th><th></th></tr></thead><tbody>` +
+        ks.map(k => `<tr><td>${esc(k.label)}</td><td><code>${esc(k.last4)}</code></td><td>${esc((k.scopes || []).join(","))}</td><td>${Number(k.use_count || 0)}</td><td>${k.revoked_at ? "已吊销" : `<button class="btn sm danger" onclick="revokeKey('${esc(k.key_id)}')">吊销</button>`}</td></tr>`).join("") +
+        `</tbody></table>`
+      : `<span class="note">暂无 Key</span>`;
+  } catch (_) {}
+}
+
 (async () => {
   const r = await api("/api/config");
   fillForm(r.config);
@@ -1179,7 +1404,7 @@ def _merge_keep_secrets(old_cfg: dict[str, Any], incoming: dict[str, Any]) -> di
                 merged["scope"].update(copy_s)
             else:
                 for k, v in incoming[section].items():
-                    if section == "server" and k == "admin_key" and not str(v or "").strip():
+                    if section == "server" and k in ("admin_key", "comm_key") and not str(v or "").strip():
                         continue
                     if section == "local" and k == "key_hex" and not str(v or "").strip():
                         continue
@@ -1325,6 +1550,24 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 except ValueError:
                     since = 0
                 self._reply_json(200, {"ok": True, "job": job_mgr.snapshot(since_seq=since)})
+                return
+            if path == "/api/auth-center":
+                cfg = config.load_config()
+                if not (cfg["server"].get("base_url") and cfg["server"].get("admin_key")):
+                    self._reply_json(200, {"ok": False, "error": "server_not_configured"})
+                    return
+                try:
+                    cli = server_control.ServerClient(cfg)
+                    self._reply_json(200, {
+                        "ok": True,
+                        "bundle": cli.auth_bundle(),
+                        "keys": cli.list_keys().get("keys", []),
+                        "oauth_clients": cli.list_oauth_clients().get("clients", []),
+                        "oauth_tokens": cli.list_oauth_tokens().get("tokens", []),
+                        "comm_keys": cli.list_comm_keys(),
+                    })
+                except Exception as exc:
+                    self._reply_json(200, {"ok": False, "error": str(exc)})
                 return
             if path == "/api/status":
                 cfg = config.load_config()
@@ -1495,7 +1738,19 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                     elif act == "wipe_all":
                         res = cli.wipe_all(str(body.get("confirm") or ""))
                     elif act == "create_key":
-                        res = cli.create_key(str(body.get("label") or "mcp-client"), ["read"])
+                        res = cli.create_key(str(body.get("label") or "mcp-client"), ["read"], ttl_days=int(body.get("ttl_days") or 0))
+                    elif act == "revoke_key":
+                        res = cli.revoke_key(str(body.get("key_id") or ""))
+                    elif act == "create_pair_code":
+                        res = cli.create_pair_code(str(body.get("label") or "桌面助手配对"))
+                    elif act == "revoke_oauth_token":
+                        res = cli.revoke_oauth_token(str(body.get("token_id") or ""))
+                    elif act == "create_comm_key":
+                        res = cli.create_comm_key(str(body.get("label") or "comm-key"), str(body.get("scope") or "all"), int(body.get("ttl_days") or 0))
+                    elif act == "revoke_comm_key":
+                        res = cli.revoke_comm_key(str(body.get("key_id") or ""))
+                    elif act == "comm_key_policy":
+                        res = cli.set_comm_key_policy(bool(body.get("require_comm_key", False)))
                     else:
                         self._reply_json(400, {"error": "unknown_action"})
                         return
