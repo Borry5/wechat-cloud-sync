@@ -491,6 +491,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="ai-keys-table" style="max-height:160px;overflow:auto"><span class="note">等待刷新…</span></div>
       </div>
     </div>
+    <div class="card">
+      <h2>🛡 云端通信密钥管理（<code>X-Comm-Key</code> / <code>wx_comm_...</code>）</h2>
+      <div class="note">本地桌面助手与云端管理后台（<code>borryapp.cn/wx-admin/</code>）均可管理通信密钥。明文仅创建时显示一次，服务端只存 SHA-256 哈希。</div>
+      <label class="chk" style="margin:8px 0"><input type="checkbox" id="ai-req-comm" onchange="toggleClientCommPolicy()"> 强制服务端 <code>/ingest/*</code> 与 <code>/control/*</code> 同时校验通信密钥</label>
+      <div style="display:grid;grid-template-columns:1.4fr 1fr 1fr auto;gap:8px;align-items:end">
+        <div><label>备注名</label><input type="text" id="ai-ck-label" placeholder="例：MacBook-Air" /></div>
+        <div><label>权限范围</label><select id="ai-ck-scope"><option value="all">all（同步+控制）</option><option value="ingest">ingest（仅上传）</option><option value="control">control（仅控制）</option></select></div>
+        <div><label>有效期(天)</label><input type="number" id="ai-ck-ttl" value="0" min="0" /></div>
+        <button class="btn pri" onclick="aiCreateCommKey()">➕ 生成通信密钥</button>
+      </div>
+      <div id="ai-ck-once" class="note hide" style="color:var(--warn);margin-top:8px;word-break:break-all"></div>
+      <div id="ai-comm-table" style="max-height:160px;overflow:auto;margin-top:10px"><span class="note">等待刷新…</span></div>
+    </div>
   </div>
 
   <!-- 2. 范围与媒体 -->
@@ -1350,6 +1363,44 @@ async function revokeOAuthToken(tid) {
   refreshAuthCenter();
 }
 
+async function aiCreateCommKey() {
+  const r = await api("/api/control", {
+    action: "create_comm_key",
+    label: (document.getElementById("ai-ck-label").value || "").trim() || "desktop-comm",
+    scope: document.getElementById("ai-ck-scope").value,
+    ttl_days: Number(document.getElementById("ai-ck-ttl").value) || 0,
+  });
+  if (r && r.key && r.key.secret) {
+    const once = document.getElementById("ai-ck-once");
+    once.classList.remove("hide");
+    once.textContent = "⚠️ 新通信密钥（仅显示一次）：" + r.key.secret + "（已自动填入本机高级设置并保存）";
+    document.getElementById("a-comm-key").value = r.key.secret;
+    await saveCfg();
+    refreshAuthCenter();
+    toast("通信密钥已创建并写入本机配置");
+  } else {
+    toast("创建失败: " + ((r && r.error) || ""));
+  }
+}
+
+async function revokeCommKey(kid) {
+  if (!confirm("确认吊销该通信密钥？")) return;
+  const r = await api("/api/control", { action: "revoke_comm_key", key_id: kid });
+  toast(r.revoked ? "通信密钥已吊销" : ("失败: " + (r.error || "")));
+  refreshAuthCenter();
+}
+
+async function toggleClientCommPolicy() {
+  const req = document.getElementById("ai-req-comm").checked;
+  if (req && !confirm("开启后，服务端 /ingest/* 与 /control/* 必须附带有效 X-Comm-Key。\n请先确保本机已配置通信密钥！")) {
+    document.getElementById("ai-req-comm").checked = false;
+    return;
+  }
+  await api("/api/control", { action: "comm_key_policy", require_comm_key: req });
+  toast(req ? "已开启强制通信密钥校验" : "已关闭强制通信密钥校验");
+  refreshAuthCenter();
+}
+
 async function refreshAuthCenter() {
   try {
     const r = await api("/api/auth-center");
@@ -1379,6 +1430,14 @@ async function refreshAuthCenter() {
         ks.map(k => `<tr><td>${esc(k.label)}</td><td><code>${esc(k.last4)}</code></td><td>${esc((k.scopes || []).join(","))}</td><td>${Number(k.use_count || 0)}</td><td>${k.revoked_at ? "已吊销" : `<button class="btn sm danger" onclick="revokeKey('${esc(k.key_id)}')">吊销</button>`}</td></tr>`).join("") +
         `</tbody></table>`
       : `<span class="note">暂无 Key</span>`;
+    const ckObj = r.comm_keys || { keys: [], require_comm_key: false };
+    document.getElementById("ai-req-comm").checked = !!ckObj.require_comm_key;
+    const cks = ckObj.keys || [];
+    document.getElementById("ai-comm-table").innerHTML = cks.length
+      ? `<table><thead><tr><th>备注</th><th>末4位</th><th>范围</th><th>调用</th><th>状态</th><th></th></tr></thead><tbody>` +
+        cks.map(k => `<tr><td>${esc(k.label)}</td><td><code>${esc(k.last4)}</code></td><td>${esc(k.scope)}</td><td>${Number(k.use_count || 0)}</td><td>${k.revoked_at ? "已吊销" : "有效"}</td><td>${k.revoked_at ? "" : `<button class="btn sm danger" onclick="revokeCommKey('${esc(k.key_id)}')">吊销</button>`}</td></tr>`).join("") +
+        `</tbody></table>`
+      : `<span class="note">暂无通信密钥</span>`;
   } catch (_) {}
 }
 

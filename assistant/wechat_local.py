@@ -667,6 +667,17 @@ def run_decrypt_pipeline(
     env["PYTHONUNBUFFERED"] = "1"
     data_root = str(local.get("wechat_data_root") or "").strip()
     account = str(local.get("account_name") or "").strip()
+    if not account:
+        dec_existing = find_decrypted_dir(cfg)
+        if dec_existing is not None:
+            account = dec_existing.name
+        elif data_root and Path(data_root).expanduser().is_dir():
+            for child in sorted(Path(data_root).expanduser().iterdir()):
+                if child.is_dir() and not child.name.startswith("._") and (child / "db_storage" / "message").is_dir():
+                    account = child.name
+                    break
+        if account and log_cb:
+            log_cb(f"自动识别微信账号目录：{account}")
 
     if allow_key_capture:
         if phase_cb:

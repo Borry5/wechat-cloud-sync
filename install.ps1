@@ -4,10 +4,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Windows 10 PowerShell 5.1 compatibility: enforce TLS 1.2 for GitHub / pip downloads
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 Write-Host "==> [1/4] Checking prerequisites (Python 3.10+, git)..."
 $Py = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $Py) { $Py = (Get-Command py -ErrorAction SilentlyContinue).Source }
+if (-not $Py) { $Py = (Get-Command python3 -ErrorAction SilentlyContinue).Source }
 if (-not $Py) { throw "Python 3.10+ not found on PATH. Install from https://www.python.org/downloads/ and check 'Add to PATH'." }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "git is required. Install Git for Windows first." }
 
@@ -44,12 +49,13 @@ try {
 
 Write-Host "==> [4/4] Creating Desktop shortcut..."
 $LauncherBat = "$InstallDir\launch.bat"
-@"
+$BatText = @"
 @echo off
 chcp 65001 >nul
 "$VenvPy" "$InstallDir\assistant\cli.py" ui --mode auto
 pause
-"@ | Set-Content -Path $LauncherBat -Encoding ASCII
+"@
+[System.IO.File]::WriteAllText($LauncherBat, $BatText, (New-Object System.Text.UTF8Encoding $false))
 
 $Wsh = New-Object -ComObject WScript.Shell
 $Desktop = [Environment]::GetFolderPath("Desktop")

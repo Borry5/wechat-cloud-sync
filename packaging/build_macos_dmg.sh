@@ -6,7 +6,7 @@ set -euo pipefail
 #   bash packaging/build_macos_dmg.sh [--version 1.0.0] [--out-dir ~/Desktop] [--install-app] [--no-dmg]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.1.0"
+VERSION="1.2.1"
 OUT_DIR="${HOME}/Desktop"
 INSTALL_APP=0
 MAKE_DMG=1
@@ -90,10 +90,22 @@ EOF
 
 SWIFT_SHELL="$ROOT_DIR/packaging/macos/WeChatCloudSyncShell.swift"
 if command -v swiftc >/dev/null 2>&1 && [[ -f "$SWIFT_SHELL" ]]; then
-  echo "==> [2.5/5] Compiling native macOS WKWebView desktop shell (Swift)..."
+  echo "==> [2.5/5] Compiling native macOS WKWebView desktop shell (macOS 12.0+ Universal if supported)..."
   mkdir -p "$BUILD_DIR/modcache"
-  swiftc -O -swift-version 5 -module-cache-path "$BUILD_DIR/modcache" -framework AppKit -framework WebKit -o "$MACOS_DIR/${APP_NAME}" "$SWIFT_SHELL"
+  BIN_ARM64="$BUILD_DIR/${APP_NAME}-arm64"
+  BIN_X64="$BUILD_DIR/${APP_NAME}-x86_64"
+  swiftc -O -swift-version 5 -target arm64-apple-macosx12.0 -module-cache-path "$BUILD_DIR/modcache" \
+    -framework AppKit -framework WebKit -o "$BIN_ARM64" "$SWIFT_SHELL"
+  if swiftc -O -swift-version 5 -target x86_64-apple-macosx12.0 -module-cache-path "$BUILD_DIR/modcache" \
+    -framework AppKit -framework WebKit -o "$BIN_X64" "$SWIFT_SHELL" 2>/dev/null; then
+    lipo -create "$BIN_ARM64" "$BIN_X64" -output "$MACOS_DIR/${APP_NAME}"
+    echo "    Built Universal binary (arm64 + x86_64, minos 12.0)"
+  else
+    cp "$BIN_ARM64" "$MACOS_DIR/${APP_NAME}"
+    echo "    Built arm64 binary (minos 12.0)"
+  fi
   chmod +x "$MACOS_DIR/${APP_NAME}"
+  otool -l "$MACOS_DIR/${APP_NAME}" | grep -E "architecture|minos" | head -n 8 || true
 else
   echo "==> [2.5/5] swiftc unavailable; falling back to standalone app-window launcher..."
   cat > "$MACOS_DIR/${APP_NAME}" <<'LAUNCHER_EOF'
