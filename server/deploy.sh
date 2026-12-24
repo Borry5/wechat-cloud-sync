@@ -184,45 +184,39 @@ COPYFILE_DISABLE=1 tar -C "$ROOT_DIR" --exclude='._*' -cf - "${PY_FILES[@]}" wec
 
 if [[ "$UPDATE_CADDY" -eq 1 ]]; then
   echo "=== 4.5/5 Safely patching /etc/caddy/Caddyfile (idempotent) ==="
-  ssh "${SSH_OPTS[@]}" "$SSH_HOST" 'set -euo pipefail
-    /usr/bin/python3 - <<PY
+  ssh "${SSH_OPTS[@]}" "$SSH_HOST" bash -s -- "${STATIC_WEB_ROOT:-/var/www/wechat-mcp}" "${CADDY_ANCHOR:-}" <<'REMOTE_CADDY'
+set -euo pipefail
+STATIC_ROOT="$1"
+ANCHOR="$2"
+/usr/bin/python3 - "$STATIC_ROOT" "$ANCHOR" <<'PY'
+import sys
 from pathlib import Path
+
+static_root, anchor = sys.argv[1], sys.argv[2]
 p = Path("/etc/caddy/Caddyfile")
 txt = p.read_text(encoding="utf-8")
 if "handle_path /wx-mcp/*" in txt:
     print("Caddy /wx-mcp route already present")
 else:
-    anchor = "\thandle /api/compression-reports* {\n\t\treverse_proxy 127.0.0.1:8787\n\t}\n"
-    insert = (
-        anchor
-        + "\thandle /.well-known/oauth-protected-resource/wx-mcp* {\n"
-        + "\t\treverse_proxy 127.0.0.1:8788\n"
-        + "\t}\n"
-        + "\thandle_path /wx-mcp/* {\n"
-        + "\t\treverse_proxy 127.0.0.1:8788 {\n"
-        + "\t\t\tflush_interval -1\n"
-        + "\t\t}\n"
-        + "\t}\n"
-        + "\thandle /wx-admin* {\n"
-        + "\t\troot * /var/www/borryapp\n"
-        + "\t\ttry_files {path} /wx-admin/index.html\n"
-        + "\t\tfile_server\n"
-        + "\t}\n"
+    block = (
+        "\thandle /.well-known/oauth-protected-resource/wx-mcp* {\n"
+        "\t\treverse_proxy 127.0.0.1:8788\n"
+        "\t}\n"
+        "\thandle_path /wx-mcp/* {\n"
+        "\t\treverse_proxy 127.0.0.1:8788 {\n"
+        "\t\t\tflush_interval -1\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\thandle /wx-admin* {\n"
+        f"\t\troot * {static_root}\n"
+        "\t\ttry_files {path} /wx-admin/index.html\n"
+        "\t\tfile_server\n"
+        "\t}\n"
     )
-    assert anchor in txt, "anchor not found in Caddyfile"
-    txt = txt.replace(anchor, insert, 1)
-if "handle /wx-admin*" not in txt:
-    wx_anchor = "\thandle_path /wx-mcp/* {\n\t\treverse_proxy 127.0.0.1:8788 {\n\t\t\tflush_interval -1\n\t\t}\n\t}\n"
-    if wx_anchor in txt:
-        txt = txt.replace(
-            wx_anchor,
-            "\thandle /.well-known/oauth-protected-resource/wx-mcp* {\n\t\treverse_proxy 127.0.0.1:8788\n\t}\n"
-            + wx_anchor
-            + "\thandle /wx-admin* {\n\t\troot * /var/www/borryapp\n\t\ttry_files {path} /wx-admin/index.html\n\t\tfile_server\n\t}\n",
-            1,
-        )
-        print("Added /.well-known/oauth-protected-resource/wx-mcp* and /wx-admin* routes")
-    # Strip query tokens from Caddy JSON access logs
+    if anchor and anchor in txt:
+        txt = txt.replace(anchor, anchor + block, 1)
+    else:
+        raise SystemExit("Please add /wx-mcp/* route manually or pass CADDY_ANCHOR in server/.deploy.env")
     log_anchor = "\t\t\t\trequest>headers>Cookie delete\n"
     log_insert = (
         log_anchor
@@ -238,9 +232,9 @@ if "handle /wx-admin*" not in txt:
     p.write_text(txt, encoding="utf-8")
     print("Patched Caddyfile with /wx-mcp/* and query-token log redaction")
 PY
-    caddy validate --config /etc/caddy/Caddyfile
-    systemctl reload caddy
-  '
+caddy validate --config /etc/caddy/Caddyfile
+systemctl reload caddy
+REMOTE_CADDY
 fi
 
 echo "=== 5/5 Live probes ==="

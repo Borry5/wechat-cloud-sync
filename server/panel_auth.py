@@ -298,7 +298,8 @@ def totp_begin(conn: sqlite3.Connection, user_id: str, username: str) -> dict[st
     conn.execute("UPDATE admin_users SET totp_pending = ?, updated_at = ? WHERE id = ?", (b32, int(time.time()), user_id))
     conn.commit()
     label = urllib.parse.quote(f"WeChatSync:{username}")
-    uri = f"otpauth://totp/{label}?secret={b32}&issuer=borryapp.cn&digits=6&period=30"
+    issuer = urllib.parse.quote(os.environ.get("WX_MCP_TOTP_ISSUER", "wechat-mcp").strip() or "wechat-mcp")
+    uri = f"otpauth://totp/{label}?secret={b32}&issuer={issuer}&digits=6&period=30"
     return {"secret": b32, "otpauth_uri": uri}
 
 

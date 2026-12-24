@@ -505,7 +505,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>🛡 云端通信密钥管理（<code>X-Comm-Key</code> / <code>wx_comm_...</code>）</h2>
-      <div class="note">本地桌面助手与云端管理后台（<code>borryapp.cn/wx-admin/</code>）均可管理通信密钥。明文仅创建时显示一次，服务端只存 SHA-256 哈希。</div>
+      <div class="note">本地桌面助手与自建管理后台（<code>/wx-admin/</code>）均可管理通信密钥。明文仅创建时显示一次，服务端只存 SHA-256 哈希。</div>
       <label class="chk" style="margin:8px 0"><input type="checkbox" id="ai-req-comm" onchange="toggleClientCommPolicy()"> 强制服务端 <code>/ingest/*</code> 与 <code>/control/*</code> 同时校验通信密钥</label>
       <div style="display:grid;grid-template-columns:1.4fr 1fr 1fr auto;gap:8px;align-items:end">
         <div><label>备注名</label><input type="text" id="ai-ck-label" placeholder="例：MacBook-Air" /></div>
@@ -1395,7 +1395,8 @@ function downloadMcpJson() {
 
 function openAdminPortal() {
   const base = ((CFG && CFG.server && CFG.server.base_url) || "").replace(/\/+$/, "");
-  const target = base ? base.replace(/\/wx-mcp$/, "") + "/wx-admin/" : "https://borryapp.cn/wx-admin/";
+  if (!base) return toast("请先在「设置与云端」填写服务器地址");
+  const target = base.includes("/wx-mcp") ? base.replace(/\/wx-mcp$/, "") + "/wx-admin/" : (base + "/");
   window.location.href = target;
 }
 

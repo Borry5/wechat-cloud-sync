@@ -1,64 +1,129 @@
 # WeChat Cloud Sync & MCP
 
-Independent, privacy-first WeChat 4.x cloud sync & read-only MCP service plus a cross-platform (macOS / Windows / Linux) local sync assistant.
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-## Components
+Open-source, privacy-first **WeChat 4.x** local/cloud sync assistant, **read-only MCP server** (pure Python stdlib — runs **locally on `127.0.0.1:8788`** or self-hosted behind HTTPS), high-speed offline **SenseVoice Small INT8** ASR pipeline, and bundled **`wechat-chat-export` Agent Skill**.
 
-- `server/`: Pure-stdlib Python 3.10+ HTTP service (`127.0.0.1:8788`) behind Caddy HTTPS:
-  - `POST /mcp` — Read-only Streamable HTTP JSON-RPC MCP (`read` scope, modeled after `cashflow-mcp`, optional `Mcp-Session-Id`, SSE + JSON).
-  - `POST /ingest/batch` — Idempotent incremental message & session upsert (`ingest` scope).
-  - `POST /ingest/media` — Optional media upload (disabled by default, guarded by file size, quota, and free-disk threshold).
-  - `GET/POST /control/*` — Remote control API for the local assistant (`admin` scope): server stats, delete session/date-range/media/all, retroactive redaction policy toggle & re-run, MCP read key management (SHA-256 hash-only).
-  - `GET /health` — Unauthenticated liveness probe (counts/version omitted).
-- `assistant/`: Cross-platform local sync assistant (standalone native desktop window + real-time progress console on `127.0.0.1:8799` + full CLI):
-  - **macOS native window**: Compiled Swift AppKit + `WKWebView` app (`WeChatCloudSync.app`) with dark titlebar, native menus/dialogs, zero browser tabs or address bar.
-  - **Windows / Linux standalone window**: Automatically uses `pywebview` if installed, else Edge/Chrome/Chromium `--app=` frameless standalone window.
-  - **Real-time progress**: Background job engine with 6-step visual stepper, dual progress bars, throughput (`msg/s`), ETA, redaction chips, top-session chart, sample before/after preview, live logs, and graceful cancel (`⏹ 安全停止`).
-  - Anti-ban offline-first reader (never injects/hooks/patches live WeChat or calls Tencent APIs).
-  - Optional key extraction integration referencing the `wechat-chat-export` skill (`chatlog-keeper` + `SIWX` + macOS unsandboxed copy).
-  - Voice built-in transcript (`packed_info_data` protobuf `5 -> 2`) + optional offline Whisper STT.
-  - Configurable sync scope (all private / groups / whitelist / blacklist / date floor / optional media default OFF).
-  - Granular local + server redaction toggles (`none` / `credentials_only` / `high_risk` / `strict_with_pseudonyms`) with dry-run preview.
-  - Advanced server settings (URL/IP, keys, batch size, TLS, paths, Whisper).
-  - Daily user-prompt scheduler (`launchd` + native macOS dialog, Windows Task Scheduler + Toast/MessageBox).
+## Features
 
-## One-Line Install from Private GitHub Repo
+- **`server/` — Independent Read-Only MCP Server (Pure Python 3.10+ stdlib)**:
+  - Runs **100% locally** (`python3 server/server.py --local`) or self-hosted behind Caddy/Nginx HTTPS.
+  - `POST /mcp` — Read-only Streamable HTTP JSON-RPC MCP (`chat_whoami`, `chat_overview`, `chat_list_sessions`, `chat_timeline`, `chat_stats`, `chat_search`, `chat_messages`, `chat_context`).
+  - **OAuth 2.1 + API Key Auth** — RFC 9728 / RFC 8414 / RFC 7591 DCR + PKCE S256 + 6-digit pairing codes + SHA-256 hashed API Keys (`sk-wx-r-...`).
+  - `POST /ingest/batch` & `POST /ingest/archive` — Idempotent incremental sync and chunked `.tar.gz` archive upload (with path-traversal and zip-bomb guards).
+  - `POST /ingest/media` — Optional media storage (disabled by default).
+  - `GET/POST /control/*` & `/admin/*` — Remote delete, retroactive redaction policy toggle & re-run, key management, PBKDF2-SHA256 `600k` admin login, RFC 6238 TOTP 2FA, and optional `X-Comm-Key` (`wx_comm_...`).
+- **`assistant/` — Cross-Platform Desktop Assistant (macOS 12.0+ / Windows 10+ / Linux)**:
+  - Standalone native macOS Universal (`arm64` + `x86_64`) `WKWebView` app (`WeChatCloudSync.app`), Windows/Linux `pywebview` or Edge/Chrome `--app=` window.
+  - Clean 5-tab UI: `同步 / AI 接入 / 范围与脱敏 / 解密与语音 / 设置与云端`.
+  - **High-speed offline ASR**: Default **`SenseVoice Small INT8` via `sherpa-onnx`** (parallel multi-worker CPU, pure-RAM SILK→PCM→float32 decoding, zero temp WAV files, auto-punctuated, zero subtitle hallucinations, **~63.8x realtime on Apple M4** vs `0.5–0.7 clips/s` with `whisper-cli`), auto-download & Whisper fallback.
+  - **Text-only voice sync**: Transcribes local `media_*.db` voices and uploads **only transcript text** (zero audio files uploaded).
+  - **Anti-ban offline-first reader**: Copies decrypted DBs read-only before scanning; never injects, hooks, or patches the running WeChat process.
+  - **Granular redaction engine**: `none` / `credentials_only` / `high_risk` / `strict_with_pseudonyms` with dry-run preview.
+- **`skills/wechat-chat-export/` — Bundled Cross-Platform Agent Skill**:
+  - Updated mirror of [`Borry5/wechat-chat-export-skill`](https://github.com/Borry5/wechat-chat-export-skill) (Windows / macOS / Linux decrypt, export, SenseVoice/Whisper ASR, trend analysis, and MCP integration).
 
-Requires [GitHub CLI (`gh`)](https://cli.github.com/) signed in (`gh auth login`) or SSH access to `Borry5/wechat-cloud-sync`:
+---
+
+## One-Line Desktop App Install
 
 ### macOS / Linux (Terminal)
 
 ```bash
-gh api repos/Borry5/wechat-cloud-sync/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+curl -fsSL https://raw.githubusercontent.com/Borry5/wechat-cloud-sync/main/install.sh | bash
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-gh api repos/Borry5/wechat-cloud-sync/contents/install.ps1 -H "Accept: application/vnd.github.raw" | Invoke-Expression
+irm https://raw.githubusercontent.com/Borry5/wechat-cloud-sync/main/install.ps1 | iex
 ```
 
-*(Fallback without `gh`: `git clone git@github.com:Borry5/wechat-cloud-sync.git` then run `bash install.sh` or `powershell -ExecutionPolicy Bypass -File install.ps1`.)*
+*(Or download the macOS Universal `.dmg` from [GitHub Releases](https://github.com/Borry5/wechat-cloud-sync/releases).)*
 
-## Build macOS DMG
+---
+
+## Run the MCP Server Locally (Zero Cloud Server Needed)
+
+No root, no Caddy, no Docker required — pure Python 3.10+ stdlib:
 
 ```bash
-bash packaging/build_macos_dmg.sh --version 1.1.0 --out-dir ~/Desktop
+# macOS / Linux
+bash scripts/start_local_mcp.sh --configure-assistant --show-keys
+# (Equivalent: python3 server/server.py --local --configure-assistant --show-keys)
+# (Or via CLI: python3 assistant/cli.py mcp-local --configure-assistant --show-keys)
+
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File scripts\start_local_mcp.ps1 --configure-assistant --show-keys
 ```
 
-## Quick Start
+What `--local` does:
+1. Stores SQLite DB (`chat.db`) and keys (`keys.json`, `0600`) in `~/.wechat-cloud-sync/mcp-local/` (Windows: `%APPDATA%\WeChatCloudSync\mcp-local\`).
+2. Auto-generates `admin_key` (`sk-wx-a-...`) and read-only `read_key` (`sk-wx-r-...`) on first run.
+3. Sets OAuth 2.1 discovery URLs to `http://127.0.0.1:8788`.
+4. With `--configure-assistant`, writes `base_url` and `admin_key` straight into your desktop assistant's `config.json`.
+5. Prints a ready-to-paste `mcp.json` snippet for **Cursor / Claude Desktop / Windsurf / any Streamable HTTP MCP client**:
+
+```json
+{
+  "mcpServers": {
+    "wechat-local": {
+      "type": "http",
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer sk-wx-r-YOUR_LOCAL_READ_KEY"
+      }
+    }
+  }
+}
+```
+
+Then run the desktop assistant (`wechat-sync ui` or `/Applications/WeChatCloudSync.app`) or CLI to sync chats & voice transcripts locally:
 
 ```bash
-# Start local sync assistant Web UI (macOS / Linux)
-python3 assistant/cli.py ui
+# Sync chat text (auto-selects chunked .tar.gz archive or streaming)
+python3 assistant/cli.py sync --mode auto
 
-# Or double-click:
-#   macOS:   /Applications/WeChatCloudSync.app (or scripts/start_assistant.command)
-#   Windows: Desktop\WeChatCloudSync.lnk (or scripts\start_assistant.bat)
+# Transcribe voices offline with SenseVoice INT8 and push transcripts only (no audio)
+python3 assistant/cli.py stt-sync --engine sensevoice --order private,group
 ```
 
-## Security Notes
+---
 
-- API keys are stored **strictly as SHA-256 hashes** on the server.
-- Local secrets live in `~/.wechat-cloud-sync/config.json` (`0600`). Never commit keys, decrypted DBs, or chat exports.
+## Self-Hosted Cloud Deployment (Optional)
+
+1. Copy [`server/.deploy.env.example`](./server/.deploy.env.example) to `server/.deploy.env` (gitignored) and fill in your SSH host, domain, and optional Caddy settings.
+2. On your server, configure `/etc/wechat-mcp.env` with `WX_MCP_PUBLIC_URL`, `WX_MCP_DOCS_URL`, and `WX_MCP_TOTP_ISSUER`.
+3. Deploy with backup-first rolling update:
+
+```bash
+bash server/deploy.sh [--update-caddy]
+# Rollback if needed:
+bash server/deploy.sh --rollback latest
+```
+
+---
+
+## Build macOS Universal DMG
+
+```bash
+bash packaging/build_macos_dmg.sh --version 1.5.0 --out-dir ~/Desktop --install-app
+```
+
+---
+
+## Run Tests
+
+```bash
+python3 -m unittest discover -s server/tests -v
+python3 -m unittest discover -s assistant/tests -v
+```
+
+---
+
+## Security & Privacy Disclaimer
+
+- Intended strictly for backing up, indexing, and analyzing **your own** locally stored WeChat data on devices you own or administer.
+- API keys and communication keys are stored **strictly as SHA-256 hashes** on the server; local secrets live in `~/.wechat-cloud-sync/` (`0600`).
 - Raw WeChat databases and encryption keys never leave your local device.
+- Licensed under the [MIT License](./LICENSE).

@@ -481,6 +481,45 @@ class TestOAuthAndAdminPanel(unittest.TestCase):
         st, _, _ = self._json_req("POST", "/admin/login", {"username": "borry", "password": "StrongPassword!123", "totp": code6})
         self.assertEqual(st, 200)
 
+    def test_local_mode_keys_and_oauth_default(self) -> None:
+        import os
+        import oauth
+
+        with tempfile.TemporaryDirectory() as td:
+            old_home = os.environ.get("WX_SYNC_HOME")
+            old_pub = os.environ.get("WX_MCP_PUBLIC_URL")
+            old_host = os.environ.get("WX_MCP_HOST")
+            old_port = os.environ.get("WX_MCP_PORT")
+            try:
+                os.environ["WX_SYNC_HOME"] = td
+                os.environ.pop("WX_MCP_PUBLIC_URL", None)
+                os.environ["WX_MCP_HOST"] = "127.0.0.1"
+                os.environ["WX_MCP_PORT"] = "19876"
+                self.assertEqual(oauth.public_base(), "http://127.0.0.1:19876")
+                st_dir = Path(td) / "mcp-local"
+                ak1, rk1, created1 = server._ensure_local_keys(st_dir)
+                self.assertTrue(created1)
+                self.assertTrue(ak1.startswith("sk-wx-a-"))
+                self.assertTrue(rk1.startswith("sk-wx-r-"))
+                ak2, rk2, created2 = server._ensure_local_keys(st_dir)
+                self.assertFalse(created2)
+                self.assertEqual((ak1, rk1), (ak2, rk2))
+                cp = server._configure_assistant_local("http://127.0.0.1:19876", ak1)
+                cfg_obj = json.loads(cp.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_obj["server"]["base_url"], "http://127.0.0.1:19876")
+                self.assertEqual(cfg_obj["server"]["admin_key"], ak1)
+            finally:
+                for k, v in (
+                    ("WX_SYNC_HOME", old_home),
+                    ("WX_MCP_PUBLIC_URL", old_pub),
+                    ("WX_MCP_HOST", old_host),
+                    ("WX_MCP_PORT", old_port),
+                ):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

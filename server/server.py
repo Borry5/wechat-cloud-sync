@@ -947,15 +947,144 @@ def make_handler(state: AppState):
     return Handler
 
 
-def main() -> int:
-    state = AppState(
-        DB_PATH,
-        MEDIA_DIR,
-        admin_key=os.environ.get("WX_MCP_BOOTSTRAP_ADMIN_KEY", ""),
-        read_key=os.environ.get("WX_MCP_BOOTSTRAP_READ_KEY", ""),
-    )
-    server = ThreadingHTTPServer((HOST, PORT), make_handler(state))
-    print(f"wechat-mcp listening on http://{HOST}:{PORT} db={DB_PATH}", flush=True)
+def _default_local_mcp_dir() -> Path:
+    env_home = os.environ.get("WX_SYNC_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / "mcp-local"
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "WeChatCloudSync" / "mcp-local"
+    return Path.home() / ".wechat-cloud-sync" / "mcp-local"
+
+
+def _ensure_local_keys(state_dir: Path) -> tuple[str, str, bool]:
+    import secrets
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    kp = state_dir / "keys.json"
+    if kp.is_file():
+        try:
+            obj = json.loads(kp.read_text(encoding="utf-8"))
+            ak = str(obj.get("admin_key") or "").strip()
+            rk = str(obj.get("read_key") or "").strip()
+            if ak and rk:
+                return ak, rk, False
+        except (OSError, json.JSONDecodeError):
+            pass
+    ak = f"sk-wx-a-{secrets.token_urlsafe(30)}"
+    rk = f"sk-wx-r-{secrets.token_urlsafe(30)}"
+    tmp = kp.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"admin_key": ak, "read_key": rk}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, kp)
+    if os.name != "nt":
+        try:
+            os.chmod(kp, 0o600)
+        except OSError:
+            pass
+    return ak, rk, True
+
+
+def _configure_assistant_local(url: str, admin_key: str) -> Path:
+    env_home = os.environ.get("WX_SYNC_HOME", "").strip()
+    if env_home:
+        cfg_dir = Path(env_home).expanduser()
+    elif os.name == "nt":
+        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or str(Path.home())
+        cfg_dir = Path(base) / "WeChatCloudSync"
+    else:
+        cfg_dir = Path.home() / ".wechat-cloud-sync"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cp = cfg_dir / "config.json"
+    data: dict[str, Any] = {}
+    if cp.is_file():
+        try:
+            loaded = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+    srv_cfg = data.get("server")
+    if not isinstance(srv_cfg, dict):
+        srv_cfg = {}
+        data["server"] = srv_cfg
+    srv_cfg["base_url"] = url
+    srv_cfg["admin_key"] = admin_key
+    srv_cfg["verify_tls"] = False
+    tmp = cp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cp)
+    if os.name != "nt":
+        try:
+            os.chmod(cp, 0o600)
+        except OSError:
+            pass
+    return cp
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Independent wechat-mcp HTTP server (pure Python stdlib).")
+    ap.add_argument("--local", action="store_true", help="Zero-config local mode (stores DB & 0600 keys in ~/.wechat-cloud-sync/mcp-local/)")
+    ap.add_argument("--host", default=HOST, help=f"Bind host (default: {HOST})")
+    ap.add_argument("--port", type=int, default=PORT, help=f"Bind port (default: {PORT})")
+    ap.add_argument("--state-dir", default="", help="Override state directory")
+    ap.add_argument("--db-path", default="", help="Override SQLite database path")
+    ap.add_argument("--media-dir", default="", help="Override media storage directory")
+    ap.add_argument("--show-keys", action="store_true", help="Print local MCP JSON config and key path on startup")
+    ap.add_argument("--configure-assistant", action="store_true", help="Write local URL and admin key into assistant config.json")
+    args = ap.parse_args(argv)
+
+    host = str(args.host or HOST)
+    port = int(args.port or PORT)
+    os.environ["WX_MCP_HOST"] = host
+    os.environ["WX_MCP_PORT"] = str(port)
+
+    if args.local:
+        state_dir = Path(args.state_dir).expanduser() if args.state_dir else _default_local_mcp_dir()
+        if not os.environ.get("WX_MCP_PUBLIC_URL"):
+            os.environ["WX_MCP_PUBLIC_URL"] = f"http://{host}:{port}"
+        admin_key = os.environ.get("WX_MCP_BOOTSTRAP_ADMIN_KEY", "")
+        read_key = os.environ.get("WX_MCP_BOOTSTRAP_READ_KEY", "")
+        created = False
+        if not admin_key or not read_key:
+            lk_admin, lk_read, created = _ensure_local_keys(state_dir)
+            admin_key = admin_key or lk_admin
+            read_key = read_key or lk_read
+        db_path = Path(args.db_path).expanduser() if args.db_path else (state_dir / "chat.db")
+        media_dir = Path(args.media_dir).expanduser() if args.media_dir else (state_dir / "media")
+    else:
+        state_dir = Path(args.state_dir).expanduser() if args.state_dir else STATE_DIR
+        db_path = Path(args.db_path).expanduser() if args.db_path else (state_dir / "chat.db" if args.state_dir else DB_PATH)
+        media_dir = Path(args.media_dir).expanduser() if args.media_dir else (state_dir / "media" if args.state_dir else MEDIA_DIR)
+        admin_key = os.environ.get("WX_MCP_BOOTSTRAP_ADMIN_KEY", "")
+        read_key = os.environ.get("WX_MCP_BOOTSTRAP_READ_KEY", "")
+        created = False
+
+    state = AppState(db_path, media_dir, admin_key=admin_key, read_key=read_key)
+    server = ThreadingHTTPServer((host, port), make_handler(state))
+    base_url = f"http://{host}:{port}"
+    print(f"wechat-mcp listening on {base_url} db={db_path}", flush=True)
+
+    if args.local:
+        if args.configure_assistant:
+            cp = _configure_assistant_local(base_url, admin_key)
+            print(f"[local] Configured desktop assistant -> {cp}", flush=True)
+        print(f"[local] Keys stored in: {state_dir / 'keys.json'} (0600)", flush=True)
+        if created or args.show_keys:
+            snippet = {
+                "mcpServers": {
+                    "wechat-local": {
+                        "type": "http",
+                        "url": f"{base_url}/mcp",
+                        "headers": {"Authorization": f"Bearer {read_key}"},
+                    }
+                }
+            }
+            print("[local] Ready-to-paste mcp.json:\n" + json.dumps(snippet, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(f"[local] MCP endpoint: {base_url}/mcp (run with --show-keys to print mcp.json)", flush=True)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:

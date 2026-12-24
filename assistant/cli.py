@@ -34,6 +34,13 @@ def main() -> int:
     p_ui.add_argument("--no-open", action="store_true")
     p_ui.add_argument("--mode", choices=["auto", "native", "app", "browser", "none"], default="auto")
 
+    p_mcp = sub.add_parser("mcp-local", help="Run the independent wechat-mcp HTTP server locally on 127.0.0.1:8788")
+    p_mcp.add_argument("--host", default="127.0.0.1")
+    p_mcp.add_argument("--port", type=int, default=8788)
+    p_mcp.add_argument("--state-dir", default="")
+    p_mcp.add_argument("--show-keys", action="store_true")
+    p_mcp.add_argument("--configure-assistant", action="store_true")
+
     p_prev = sub.add_parser("preview", help="Dry-run scan and redaction preview (uploads nothing)")
     p_prev.add_argument("--full", action="store_true")
     p_prev.add_argument("--limit", type=int, default=0)
@@ -84,6 +91,28 @@ def main() -> int:
     if args.cmd == "ui":
         mode = "none" if args.no_open else args.mode
         return web_ui.serve_ui(port=args.port, open_browser=(mode != "none"), window_mode=mode)
+    if args.cmd == "mcp-local":
+        srv_dir = HERE.parent / "server"
+        if not (srv_dir / "server.py").is_file():
+            print(f"未找到本地 MCP 服务脚本: {srv_dir / 'server.py'}", file=sys.stderr)
+            return 1
+        if str(srv_dir) not in sys.path:
+            sys.path.insert(0, str(srv_dir))
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("wechat_mcp_local_server", srv_dir / "server.py")
+        if spec is None or spec.loader is None:
+            return 1
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        srv_args = ["--local", "--host", args.host, "--port", str(args.port)]
+        if args.state_dir:
+            srv_args.extend(["--state-dir", args.state_dir])
+        if args.show_keys:
+            srv_args.append("--show-keys")
+        if args.configure_assistant:
+            srv_args.append("--configure-assistant")
+        return int(mod.main(srv_args))
     if args.cmd == "preview":
         _print_json(sync_engine.run_sync(cfg, dry_run=True, full_rescan=args.full, max_messages=args.limit))
         return 0

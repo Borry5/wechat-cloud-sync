@@ -58,11 +58,16 @@ class OAuthError(Exception):
 
 
 def public_base() -> str:
-    return os.environ.get("WX_MCP_PUBLIC_URL", "https://borryapp.cn/wx-mcp").rstrip("/")
+    env_url = os.environ.get("WX_MCP_PUBLIC_URL", "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+    host = os.environ.get("WX_MCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = os.environ.get("WX_MCP_PORT", "8788").strip() or "8788"
+    return f"http://{host}:{port}"
 
 
 def docs_url() -> str:
-    return os.environ.get("WX_MCP_DOCS_URL", "https://borryapp.cn/wechat-sync-mcp.html")
+    return os.environ.get("WX_MCP_DOCS_URL", "https://github.com/Borry5/wechat-cloud-sync#readme")
 
 
 def resource_url() -> str:

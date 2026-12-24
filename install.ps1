@@ -30,7 +30,7 @@ if (Test-Path "$InstallDir\.git") {
     if ($UseGh) {
         gh repo clone $Repo $InstallDir
     } else {
-        git clone "git@github.com:$Repo.git" $InstallDir
+        git clone "https://github.com/$Repo.git" $InstallDir
     }
 }
 

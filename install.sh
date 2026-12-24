@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-line installer for Borry5/wechat-cloud-sync (macOS / Linux).
-# Private repo usage (requires GitHub CLI `gh` logged in, OR pre-configured SSH key):
-#   gh api repos/Borry5/wechat-cloud-sync/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
+# One-line installer for Borry5/wechat-cloud-sync (macOS / Linux):
+#   curl -fsSL https://raw.githubusercontent.com/Borry5/wechat-cloud-sync/main/install.sh | bash
 
 REPO_SLUG="${WX_SYNC_REPO:-Borry5/wechat-cloud-sync}"
 INSTALL_DIR="${WX_SYNC_INSTALL_DIR:-$HOME/.local/share/wechat-cloud-sync}"
@@ -21,7 +20,7 @@ else
   if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     gh repo clone "$REPO_SLUG" "$INSTALL_DIR"
   else
-    git clone "git@github.com:${REPO_SLUG}.git" "$INSTALL_DIR"
+    git clone "https://github.com/${REPO_SLUG}.git" "$INSTALL_DIR"
   fi
 fi
 
