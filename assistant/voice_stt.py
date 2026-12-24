@@ -11,12 +11,14 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
+import urllib.request
 import wave
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import config
 import redaction
@@ -63,10 +65,162 @@ def _has_pilk() -> bool:
         return False
 
 
+def find_whisper_model(cfg: dict[str, Any]) -> Path | None:
+    local = cfg.get("local") or {}
+    cands: list[Path] = []
+    conf = str(local.get("whisper_model") or "").strip()
+    if conf:
+        cands.append(Path(conf).expanduser())
+    exp_home = str(local.get("export_home") or "").strip()
+    if exp_home:
+        cands.append(Path(exp_home).expanduser() / "models" / "ggml-small.bin")
+    cands.extend([
+        config.default_config_dir() / "models" / "ggml-small.bin",
+        Path.home() / ".cache" / "whisper" / "ggml-small.bin",
+        Path.home() / "WeChatExport" / "models" / "ggml-small.bin",
+    ])
+    for p in cands:
+        if p.is_file() and p.stat().st_size > 10 * 1024 * 1024:
+            return p
+    return None
+
+
+def _auto_find_existing_pilk_site(cfg: dict[str, Any]) -> Path | None:
+    """Locate an existing venv containing pilk (compatible Python major.minor only)."""
+    cur_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+    local = cfg.get("local") or {}
+    roots: list[Path] = []
+    if local.get("export_home"):
+        roots.append(Path(str(local["export_home"])).expanduser() / ".venv")
+    roots.append(Path.home() / ".local" / "share" / "wechat-cloud-sync" / ".venv")
+    if sys.platform == "darwin" and Path("/Volumes").is_dir():
+        try:
+            roots.extend(sorted(Path("/Volumes").glob("*/02-微信工具与数据/WeChatExport/.venv")))
+            roots.extend(sorted(Path("/Volumes").glob("*/WeChatExport/.venv")))
+        except OSError:
+            pass
+    for root in roots:
+        if os.name == "nt":
+            sp = root / "Lib" / "site-packages"
+            if (sp / "pilk").is_dir():
+                return sp
+        else:
+            sp = root / "lib" / f"python{cur_mm}" / "site-packages"
+            if (sp / "pilk").is_dir():
+                return sp
+    return None
+
+
+def _download_whisper_model(dest: Path, log_cb: Callable[[str, str], None] | None = None, progress_cb: Callable[[str], None] | None = None) -> bool:
+    urls = (
+        "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".part")
+    for url in urls:
+        try:
+            if log_cb:
+                log_cb(f"正在自动下载 Whisper small 模型：{url}", "info")
+            req = urllib.request.Request(url, headers={"User-Agent": "WeChatCloudSync/1.4"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                tot = int(resp.headers.get("Content-Length") or 0)
+                got = 0
+                last_t = 0.0
+                with open(tmp, "wb") as wf:
+                    while True:
+                        buf = resp.read(512 * 1024)
+                        if not buf:
+                            break
+                        wf.write(buf)
+                        got += len(buf)
+                        now = time.monotonic()
+                        if progress_cb and (now - last_t > 0.3 or got == tot):
+                            last_t = now
+                            pct = f"{got / tot * 100:.1f}%" if tot > 0 else f"{got / 1048576:.1f} MB"
+                            progress_cb(f"下载 ggml-small.bin：{got / 1048576:.1f} / {tot / 1048576:.1f} MB（{pct}）" if tot else f"下载 ggml-small.bin：{pct}")
+            if tmp.stat().st_size > 100 * 1024 * 1024:
+                os.replace(tmp, dest)
+                if log_cb:
+                    log_cb(f"Whisper 模型下载完成：{dest}", "ok")
+                return True
+        except Exception as exc:
+            if log_cb:
+                log_cb(f"镜像下载失败，切换备用源：{exc}", "warn")
+            tmp.unlink(missing_ok=True)
+    return False
+
+
+def ensure_stt_dependencies(
+    cfg: dict[str, Any],
+    *,
+    log_cb: Callable[[str, str], None] | None = None,
+    detail_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Auto-discover missing STT dependencies (`pilk`, `whisper-cli`, `ggml-small.bin`) and auto-install them."""
+    def _log(msg: str, lvl: str = "info") -> None:
+        if log_cb:
+            log_cb(msg, lvl)
+
+    # 1. pilk (SILK decoder)
+    if not _has_pilk():
+        found_sp = _auto_find_existing_pilk_site(cfg)
+        if found_sp is not None:
+            sys.path.insert(0, str(found_sp))
+            _log(f"自动复用本地已安装的 pilk：{found_sp}", "ok")
+    if not _has_pilk():
+        _log("未检测到 pilk（SILK 解码库），正在自动执行 pip install pilk…", "info")
+        if detail_cb:
+            detail_cb("正在自动安装 pilk（SILK 语音解码库）…")
+        cmd = [sys.executable, "-m", "pip", "install", "pilk"]
+        if sys.prefix == sys.base_prefix and sys.platform != "win32":
+            cmd.append("--break-system-packages")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if proc.returncode == 0:
+            import importlib
+            importlib.invalidate_caches()
+            _log("pilk 自动安装成功", "ok")
+        else:
+            _log(f"pilk 自动安装失败：{(proc.stderr or proc.stdout)[-300:]}", "err")
+            return {"ok": False, "error": "无法自动安装 pilk，请检查网络或编译器环境"}
+
+    # 2. whisper-cli binary
+    cli = find_whisper_cli(str((cfg.get("local") or {}).get("whisper_cli") or ""))
+    if not cli:
+        if sys.platform == "darwin" and shutil.which("brew"):
+            _log("未检测到 whisper-cli，正在自动执行 brew install whisper-cpp…", "info")
+            if detail_cb:
+                detail_cb("正在通过 Homebrew 自动安装 whisper-cpp…")
+            proc = subprocess.run(["brew", "install", "whisper-cpp"], capture_output=True, text=True, timeout=600)
+            if proc.returncode == 0:
+                cli = find_whisper_cli("")
+                if cli:
+                    _log(f"whisper-cli 自动安装成功：{cli}", "ok")
+            else:
+                _log(f"brew install whisper-cpp 失败：{(proc.stderr or proc.stdout)[-300:]}", "err")
+        elif os.name == "nt" and shutil.which("winget"):
+            _log("未检测到 whisper-cli，正在尝试 winget 安装…", "info")
+            subprocess.run(["winget", "install", "-e", "--id", "ggml.whisper.cpp"], capture_output=True, text=True, timeout=600)
+            cli = find_whisper_cli("")
+    if not cli:
+        return {"ok": False, "error": "未找到且无法自动安装 whisper-cli（macOS: brew install whisper-cpp；Windows: 下载 whisper-cli.exe 加入 PATH）"}
+
+    # 3. ggml-small.bin model
+    model = find_whisper_model(cfg)
+    if model is None:
+        dest = config.default_config_dir() / "models" / "ggml-small.bin"
+        if _download_whisper_model(dest, log_cb=log_cb, progress_cb=detail_cb):
+            model = dest
+    if model is None:
+        return {"ok": False, "error": "未找到且无法自动下载 ggml-small.bin Whisper 模型"}
+
+    return {"ok": True, "whisper_cli": cli, "model_path": str(model)}
+
+
 def stt_status(cfg: dict[str, Any]) -> dict[str, Any]:
     local = cfg.get("local") or {}
     cli = find_whisper_cli(str(local.get("whisper_cli") or ""))
-    model = Path(str(local.get("whisper_model") or "")).expanduser()
+    model = find_whisper_model(cfg) or Path(str(local.get("whisper_model") or "")).expanduser()
     cp = stt_cache_path()
     cached_n = 0
     if cp.is_file():
@@ -235,23 +389,28 @@ def transcribe_from_media_dbs(
     import sync_engine
 
     t0 = time.monotonic()
-    st = stt_status(cfg)
-    if not st["cli_available"]:
-        return {"ok": False, "error": "未找到 whisper-cli（macOS: brew install whisper-cpp）"}
-    if not st["model_available"]:
-        return {"ok": False, "error": f"未找到 Whisper 模型文件: {st['model_path']}"}
-    if not st["pilk_available"]:
-        return {"ok": False, "error": "当前 Python 环境未安装 pilk（SILK 语音解码库），请使用 WeChatExport/.venv/bin/python 或 pip install pilk"}
-
-    dec_dir = wechat_local.find_decrypted_dir(cfg)
-    if not dec_dir:
-        return {"ok": False, "error": "未找到已解密微信数据库目录"}
-
     def _log(msg: str, level: str = "info") -> None:
         if job is not None:
             job.log(msg, level)
         if stdout_progress:
             print(f"[{time.strftime('%H:%M:%S')}] [{level.upper()}] {msg}", flush=True)
+
+    if job is not None:
+        job.set_step("scan", "running", "检查与自动安装依赖", 0.0)
+        job.update(phase="scan", phase_label="检查/自动安装 STT 依赖", overall_pct=1.0, detail="自动查找 pilk / whisper-cli / ggml-small.bin，缺失将自动安装…")
+
+    deps = ensure_stt_dependencies(
+        cfg,
+        log_cb=_log,
+        detail_cb=(lambda d: job.update(detail=d)) if job is not None else None,
+    )
+    if not deps.get("ok"):
+        return {"ok": False, "error": str(deps.get("error") or "依赖准备失败")}
+    st = {"whisper_cli": deps["whisper_cli"], "model_path": deps["model_path"]}
+
+    dec_dir = wechat_local.find_decrypted_dir(cfg)
+    if not dec_dir:
+        return {"ok": False, "error": "未找到已解密微信数据库目录"}
 
     def _check_cancel() -> bool:
         return bool(job is not None and job.is_cancelled)

@@ -1155,7 +1155,9 @@ async function refreshStatus() {
   if (r.server_status && !r.server_error) {
     document.getElementById("k-srv").textContent = "在线 ✓";
     document.getElementById("k-srv").className = "v ok";
-    document.getElementById("k-srv-sub").textContent = "策略: " + (r.server_status.redaction_policy || "-");
+    const rp = r.server_status.redaction_policy;
+    const rpTxt = rp && typeof rp === "object" ? (rp.enabled ? (rp.level || "开启") : ("关闭 (" + (rp.level || "none") + ")")) : (rp || "-");
+    document.getElementById("k-srv-sub").textContent = "策略: " + rpTxt;
     document.getElementById("k-msg").textContent = (r.server_status.messages || 0).toLocaleString();
     document.getElementById("k-msg-sub").textContent = (r.server_status.sessions || 0).toLocaleString() + " 个会话";
     document.getElementById("k-disk").textContent = (r.server_status.disk_free_bytes / 1073741824).toFixed(1) + " GB";

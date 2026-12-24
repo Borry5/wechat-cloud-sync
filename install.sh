@@ -25,12 +25,12 @@ else
   fi
 fi
 
-echo "==> [3/4] Setting up Python virtual environment (zstandard + jieba)..."
+echo "==> [3/4] Setting up Python virtual environment (zstandard + jieba + pilk)..."
 if [[ ! -d "$INSTALL_DIR/.venv" ]]; then
   python3 -m venv "$INSTALL_DIR/.venv"
 fi
 "$INSTALL_DIR/.venv/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
-"$INSTALL_DIR/.venv/bin/python" -m pip install zstandard jieba || echo "Warn: optional deps failed; pure-stdlib fallback still works."
+"$INSTALL_DIR/.venv/bin/python" -m pip install zstandard jieba pilk || echo "Warn: optional deps failed; assistant will auto-retry when needed."
 
 echo "==> [4/4] Installing launcher..."
 mkdir -p "$BIN_DIR"

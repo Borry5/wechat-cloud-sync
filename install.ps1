@@ -34,7 +34,7 @@ if (Test-Path "$InstallDir\.git") {
     }
 }
 
-Write-Host "==> [3/4] Setting up Python virtual environment (zstandard + jieba)..."
+Write-Host "==> [3/4] Setting up Python virtual environment (zstandard + jieba + pilk)..."
 $VenvDir = "$InstallDir\.venv"
 $VenvPy = "$VenvDir\Scripts\python.exe"
 if (-not (Test-Path $VenvPy)) {
@@ -42,9 +42,9 @@ if (-not (Test-Path $VenvPy)) {
 }
 try {
     & $VenvPy -m pip install --upgrade pip | Out-Null
-    & $VenvPy -m pip install zstandard jieba
+    & $VenvPy -m pip install zstandard jieba pilk
 } catch {
-    Write-Warning "Optional pip install failed; pure-stdlib fallback remains usable."
+    Write-Warning "Optional pip install failed; assistant will auto-retry when needed."
 }
 
 Write-Host "==> [4/4] Creating Desktop shortcut..."
