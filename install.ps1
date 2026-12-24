@@ -47,7 +47,7 @@ $LauncherBat = "$InstallDir\launch.bat"
 @"
 @echo off
 chcp 65001 >nul
-"$VenvPy" "$InstallDir\assistant\cli.py" ui
+"$VenvPy" "$InstallDir\assistant\cli.py" ui --mode auto
 pause
 "@ | Set-Content -Path $LauncherBat -Encoding ASCII
 

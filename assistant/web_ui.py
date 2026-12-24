@@ -1,17 +1,23 @@
-"""Local desktop Web Console for WeChat Cloud Sync Assistant (127.0.0.1 only, CSRF-protected)."""
+"""Local desktop console for WeChat Cloud Sync Assistant (standalone window + real-time progress, 127.0.0.1 only)."""
 
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import shutil
+import subprocess
+import sys
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import config
+import jobs
 import redaction
 import scheduler
 import server_control
@@ -25,58 +31,275 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>微信云同步助手 · 本地控制台</title>
+<title>微信云同步助手</title>
 <style>
   :root {
-    --bg: #0b0f19; --card: #121826; --card2: #182032; --border: rgba(255,255,255,.09);
-    --txt: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --ok: #34d399; --warn: #fbbf24; --danger: #f43f5e;
+    --bg: #0b0f19; --card: #111827; --card2: #172033; --card3: #0d1322;
+    --border: rgba(255,255,255,.085); --border2: rgba(56,189,248,.32);
+    --txt: #f1f5f9; --muted: #94a3b8; --dim: #64748b;
+    --accent: #38bdf8; --accent2: #0ea5e9; --ok: #34d399; --warn: #fbbf24; --danger: #f43f5e;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--txt); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13.5px; line-height: 1.55; }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 22px 20px 60px; }
-  header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
-  h1 { font-size: 20px; margin: 0; display: flex; align-items: center; gap: 10px; }
-  .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: rgba(52,211,153,.14); color: var(--ok); border: 1px solid rgba(52,211,153,.3); }
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-  .tab { border: 1px solid var(--border); background: var(--card); color: var(--muted); padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 12.5px; }
-  .tab.active { background: var(--accent); color: #06101b; border-color: var(--accent); font-weight: 700; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--txt);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 18px 22px 44px; }
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 12px; margin-bottom: 14px;
+    user-select: none; -webkit-user-select: none;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-icon {
+    width: 30px; height: 30px; border-radius: 9px;
+    background: linear-gradient(135deg, #0ea5e9, #10b981);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 16px; box-shadow: 0 4px 14px rgba(14,165,233,.28);
+  }
+  h1 { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -.01em; }
+  .badge {
+    font-size: 11px; padding: 2px 9px; border-radius: 999px;
+    background: rgba(52,211,153,.12); color: var(--ok);
+    border: 1px solid rgba(52,211,153,.28); font-weight: 600;
+  }
+  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .live-pill {
+    display: none; align-items: center; gap: 7px;
+    background: rgba(56,189,248,.12); border: 1px solid rgba(56,189,248,.35);
+    color: #bae6fd; padding: 4px 12px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 600; cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+  .live-pill.show { display: inline-flex; }
+  .live-pill.ok { background: rgba(52,211,153,.12); border-color: rgba(52,211,153,.35); color: #a7f3d0; }
+  .live-pill.warn { background: rgba(251,191,36,.12); border-color: rgba(251,191,36,.35); color: #fde68a; }
+  .live-pill.err { background: rgba(244,63,94,.12); border-color: rgba(244,63,94,.35); color: #fecdd3; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+  .dot.pulse { animation: pulse 1.2s ease-in-out infinite; }
+  .live-pill.ok .dot { background: var(--ok); }
+  .live-pill.warn .dot { background: var(--warn); }
+  .live-pill.err .dot { background: var(--danger); }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.8); } }
+
+  .tabs {
+    display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px;
+    border-bottom: 1px solid var(--border); padding-bottom: 11px;
+    user-select: none; -webkit-user-select: none;
+  }
+  .tab {
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    padding: 6px 13px; border-radius: 999px; cursor: pointer;
+    font-size: 12.5px; transition: all .15s ease;
+  }
+  .tab:hover { border-color: rgba(255,255,255,.18); color: var(--txt); }
+  .tab.active { background: var(--accent); color: #05121f; border-color: var(--accent); font-weight: 700; }
   .panel { display: none; }
   .panel.active { display: block; }
   .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
-  @media (max-width: 780px) { .grid { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 14px; }
-  .card h2 { font-size: 14.5px; margin: 0 0 12px; color: #e2e8f0; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px 18px; margin-bottom: 14px;
+  }
+  .card h2 { font-size: 14px; font-weight: 700; margin: 0 0 10px; color: #e2e8f0; display: flex; align-items: center; gap: 8px; }
   .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
-  @media (max-width: 700px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
-  .kpi { background: var(--card2); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
-  .kpi .v { font-size: 19px; font-weight: 800; }
-  .kpi .l { font-size: 11px; color: var(--muted); }
+  @media (max-width: 720px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  .kpi {
+    background: linear-gradient(180deg, #172033, #121a2b);
+    border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+  }
+  .kpi .v { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .kpi .v.ok { color: var(--ok); }
+  .kpi .v.warn { color: var(--warn); }
+  .kpi .l { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .kpi .sub { font-size: 10.5px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
   label { display: block; color: var(--muted); font-size: 12px; margin: 9px 0 4px; }
   input[type=text], input[type=password], input[type=number], input[type=date], input[type=time], select, textarea {
     width: 100%; background: var(--bg); color: var(--txt); border: 1px solid var(--border);
-    border-radius: 9px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+    border-radius: 9px; padding: 7px 10px; font-size: 13px; font-family: inherit; outline: none;
   }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.16); }
   textarea { min-height: 70px; resize: vertical; }
-  .chk { display: flex; align-items: center; gap: 8px; margin: 6px 0; color: var(--txt); cursor: pointer; }
-  .chk input { width: auto; }
-  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-  button.btn { border: 1px solid var(--border); background: var(--card2); color: var(--txt); padding: 8px 14px; border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 600; }
-  button.btn.pri { background: var(--accent); color: #06101b; border-color: var(--accent); }
+  .chk { display: flex; align-items: center; gap: 8px; margin: 6px 0; color: var(--txt); cursor: pointer; font-size: 12.8px; }
+  .chk input { width: auto; accent-color: var(--accent); }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; user-select: none; -webkit-user-select: none; }
+  button.btn {
+    border: 1px solid var(--border); background: var(--card2); color: var(--txt);
+    padding: 7px 13px; border-radius: 9px; cursor: pointer; font-size: 12.5px;
+    font-weight: 600; transition: all .14s ease; display: inline-flex; align-items: center; gap: 5px;
+  }
+  button.btn:hover:not(:disabled) { background: #1e2940; border-color: rgba(255,255,255,.18); }
+  button.btn:disabled { opacity: .48; cursor: not-allowed; }
+  button.btn.sm { padding: 4px 10px; font-size: 11.5px; border-radius: 7px; }
+  button.btn.pri { background: linear-gradient(180deg, #38bdf8, #0ea5e9); color: #05121f; border-color: #38bdf8; }
+  button.btn.pri:hover:not(:disabled) { filter: brightness(1.07); }
   button.btn.ok { background: var(--ok); color: #052e16; border-color: var(--ok); }
-  button.btn.danger { background: rgba(244,63,94,.16); color: #fda4af; border-color: rgba(244,63,94,.4); }
-  pre { background: #070a12; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; max-height: 320px; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
-  .note { font-size: 12px; color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; font-size: 12.2px; }
-  th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { color: var(--muted); }
-  #toast { position: fixed; right: 18px; bottom: 18px; background: #1e293b; border: 1px solid var(--accent); color: #fff; padding: 10px 14px; border-radius: 10px; display: none; max-width: 380px; z-index: 99; }
+  button.btn.danger { background: rgba(244,63,94,.16); color: #fda4af; border-color: rgba(244,63,94,.42); }
+  button.btn.danger:hover:not(:disabled) { background: rgba(244,63,94,.26); }
+
+  /* Progress panel */
+  .prog-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+  .prog-title-row { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .prog-title { font-size: 14.5px; font-weight: 700; color: #f8fafc; }
+  .status-tag {
+    font-size: 11px; padding: 2px 9px; border-radius: 999px; font-weight: 700;
+    background: rgba(148,163,184,.14); color: var(--muted); border: 1px solid rgba(148,163,184,.25);
+  }
+  .status-tag.running { background: rgba(56,189,248,.16); color: #7dd3fc; border-color: rgba(56,189,248,.4); }
+  .status-tag.done { background: rgba(52,211,153,.14); color: #6ee7b7; border-color: rgba(52,211,153,.38); }
+  .status-tag.cancelled { background: rgba(251,191,36,.14); color: #fde68a; border-color: rgba(251,191,36,.38); }
+  .status-tag.error { background: rgba(244,63,94,.16); color: #fda4af; border-color: rgba(244,63,94,.4); }
+  .elapsed { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .stepper {
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 7px; margin-bottom: 14px;
+  }
+  @media (max-width: 820px) { .stepper { grid-template-columns: repeat(3, 1fr); } }
+  .step {
+    background: var(--card3); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 9px; min-width: 0; transition: all .2s ease;
+  }
+  .step .s-top { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .step .s-ico {
+    width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 10px; flex-shrink: 0; background: rgba(148,163,184,.16); color: var(--muted);
+  }
+  .step .s-sub { font-size: 10.5px; color: var(--dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  .step.running { border-color: rgba(56,189,248,.48); background: rgba(14,165,233,.09); }
+  .step.running .s-top { color: #e0f2fe; }
+  .step.running .s-ico { background: var(--accent); color: #05121f; animation: pulse 1.1s infinite; }
+  .step.done { border-color: rgba(52,211,153,.32); background: rgba(16,185,129,.06); }
+  .step.done .s-top { color: #d1fae5; }
+  .step.done .s-ico { background: var(--ok); color: #052e16; }
+  .step.skipped { opacity: .68; }
+  .step.error { border-color: rgba(244,63,94,.45); background: rgba(244,63,94,.08); }
+  .step.error .s-top { color: #fecdd3; }
+  .step.error .s-ico { background: var(--danger); color: #fff; }
+
+  .bar-block { margin-bottom: 11px; }
+  .bar-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+  .bar-label { font-size: 12.2px; font-weight: 600; color: #e2e8f0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-pct { font-size: 13px; font-weight: 800; color: var(--accent); flex-shrink: 0; }
+  .bar-track {
+    width: 100%; height: 12px; border-radius: 999px; background: #070b14;
+    border: 1px solid var(--border); overflow: hidden; position: relative;
+  }
+  .bar-track.sub { height: 7px; }
+  .bar-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, #0ea5e9, #38bdf8 55%, #34d399);
+    transition: width .22s ease;
+    position: relative;
+  }
+  .bar-fill.sub { background: linear-gradient(90deg, #6366f1, #38bdf8); }
+  .bar-fill.done { background: linear-gradient(90deg, #10b981, #34d399); }
+  .bar-fill.err { background: linear-gradient(90deg, #e11d48, #fb7185); }
+  .bar-fill.warn { background: linear-gradient(90deg, #d97706, #fbbf24); }
+  .bar-fill.running::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,.28), transparent);
+    animation: shimmer 1.4s linear infinite;
+  }
+  .bar-fill.indet {
+    width: 36% !important;
+    animation: indet 1.35s ease-in-out infinite;
+  }
+  @keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+  @keyframes indet { 0% { margin-left: -36%; } 50% { margin-left: 64%; } 100% { margin-left: 100%; } }
+
+  .detail-banner {
+    background: var(--card3); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: 9px; padding: 9px 12px; font-size: 12.4px; color: #cbd5e1;
+    margin-bottom: 12px; min-height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .detail-banner.ok { border-left-color: var(--ok); }
+  .detail-banner.warn { border-left-color: var(--warn); }
+  .detail-banner.err { border-left-color: var(--danger); color: #fecdd3; }
+
+  .metrics-grid {
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 12px;
+  }
+  @media (max-width: 900px) { .metrics-grid { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 560px) { .metrics-grid { grid-template-columns: repeat(2, 1fr); } }
+  .m-tile {
+    background: var(--card3); border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  }
+  .m-tile .mv { font-size: 13.5px; font-weight: 700; color: #f1f5f9; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .m-tile .ml { font-size: 10.5px; color: var(--dim); margin-top: 2px; }
+
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .chip {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(251,191,36,.1); color: #fde68a; border: 1px solid rgba(251,191,36,.28);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .log-box {
+    background: #060911; border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 10px; height: 220px; overflow-y: auto;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.55;
+  }
+  .log-ln { display: flex; gap: 8px; padding: 1px 0; word-break: break-word; }
+  .log-ts { color: #475569; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .log-msg.info { color: #cbd5e1; }
+  .log-msg.ok { color: #6ee7b7; }
+  .log-msg.warn { color: #fde68a; }
+  .log-msg.err { color: #fda4af; }
+  .log-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .log-toolbar-right { display: flex; align-items: center; gap: 8px; user-select: none; -webkit-user-select: none; }
+
+  .summary-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; margin-top: 12px; }
+  @media (max-width: 820px) { .summary-grid { grid-template-columns: 1fr; } }
+  .mini-card { background: var(--card3); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .mini-card h3 { font-size: 12px; color: var(--muted); margin: 0 0 8px; }
+  .sess-bar { display: grid; grid-template-columns: minmax(90px, 130px) 1fr 56px; align-items: center; gap: 8px; margin-bottom: 5px; font-size: 11.5px; }
+  .sess-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e2e8f0; }
+  .sess-track { height: 6px; background: rgba(255,255,255,.06); border-radius: 999px; overflow: hidden; }
+  .sess-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+  .sess-cnt { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  pre {
+    background: #060911; border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 12px; overflow: auto; max-height: 300px; font-size: 11.5px;
+    white-space: pre-wrap; word-break: break-word; color: #cbd5e1; margin: 6px 0 0;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  .note { font-size: 11.8px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { padding: 5px 7px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .before-cell { color: #fda4af; max-width: 240px; word-break: break-word; }
+  .after-cell { color: #6ee7b7; max-width: 240px; word-break: break-word; }
+  #toast {
+    position: fixed; right: 20px; bottom: 20px; background: #1e293b;
+    border: 1px solid var(--accent); color: #fff; padding: 9px 14px;
+    border-radius: 10px; display: none; max-width: 400px; z-index: 99;
+    box-shadow: 0 10px 28px rgba(0,0,0,.45); font-size: 12.5px;
+  }
+  .hide { display: none !important; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>🛰 微信云同步助手 <span class="badge">反封号 · 仅离线只读快照</span></h1>
-    <div class="note">配置保存于本地 ~/.wechat-cloud-sync/config.json（0600 权限）</div>
+    <div class="brand">
+      <div class="brand-icon">🛰</div>
+      <h1>微信云同步助手</h1>
+      <span class="badge">反封号 · 仅离线只读快照</span>
+    </div>
+    <div class="header-right">
+      <div id="live-pill" class="live-pill" onclick="switchTab('overview')" title="点击查看任务详情">
+        <span class="dot pulse" id="live-dot"></span>
+        <span id="live-pill-txt">同步中</span>
+      </div>
+      <div class="note">配置保存于本地 ~/.wechat-cloud-sync/config.json（0600）</div>
+    </div>
   </header>
 
   <div class="tabs">
@@ -91,22 +314,108 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- 1. 总览与同步 -->
   <div id="p-overview" class="panel active">
     <div class="kpis">
-      <div class="kpi"><div class="v" id="k-dec">-</div><div class="l">本地解密库</div></div>
-      <div class="kpi"><div class="v" id="k-srv">-</div><div class="l">云端连通性</div></div>
-      <div class="kpi"><div class="v" id="k-msg">-</div><div class="l">云端消息总量</div></div>
-      <div class="kpi"><div class="v" id="k-disk">-</div><div class="l">服务器可用磁盘</div></div>
+      <div class="kpi"><div class="v" id="k-dec">-</div><div class="l">本地解密库</div><div class="sub" id="k-dec-sub">-</div></div>
+      <div class="kpi"><div class="v" id="k-srv">-</div><div class="l">云端连通性</div><div class="sub" id="k-srv-sub">-</div></div>
+      <div class="kpi"><div class="v" id="k-msg">-</div><div class="l">云端消息总量</div><div class="sub" id="k-msg-sub">-</div></div>
+      <div class="kpi"><div class="v" id="k-disk">-</div><div class="l">服务器可用磁盘</div><div class="sub" id="k-last-sub">上次同步：-</div></div>
     </div>
+
     <div class="card">
-      <h2>标准同步流程（零注入 · 不触碰运行中的微信）</h2>
-      <p class="note">① 复制本地已解密数据库到临时只读快照 → ② 按白/黑名单与游标增量抽取 → ③ 本地高危脱敏 & 预分词 → ④ 批量 HTTPS 推送到独立 <code>wechat-mcp</code> 服务。</p>
-      <div class="btns">
-        <button class="btn" onclick="runSync(true, false)">🔍 预览脱敏 (Dry-Run)</button>
-        <button class="btn pri" onclick="runSync(false, false)">🚀 立即增量同步</button>
-        <button class="btn" onclick="runSync(false, true)">♻️ 全量重扫校验</button>
-        <button class="btn" onclick="refreshStatus()">↻ 刷新状态</button>
+      <div class="prog-head">
+        <div>
+          <div class="prog-title-row">
+            <span class="prog-title" id="prog-title">标准同步流程（零注入 · 不触碰运行中的微信）</span>
+            <span class="status-tag" id="prog-badge">空闲</span>
+          </div>
+          <div class="note" style="margin-top:3px">只读快照 → 统计会话与总量 → 增量抽取 → 本地高危脱敏 & 预分词 → 批量 HTTPS 推送至独立 <code>wechat-mcp</code></div>
+        </div>
+        <div class="elapsed" id="prog-elapsed">耗时 00:00</div>
       </div>
-      <label>执行日志 / 脱敏抽样结果</label>
-      <pre id="sync-out">等待操作…</pre>
+
+      <div class="btns" style="margin-top:0;margin-bottom:14px">
+        <button class="btn" id="btn-dry" onclick="runSync(true, false)">🔍 预览脱敏 (Dry-Run)</button>
+        <button class="btn pri" id="btn-sync" onclick="runSync(false, false)">🚀 立即增量同步</button>
+        <button class="btn" id="btn-full" onclick="runSync(false, true)">♻️ 全量重扫校验</button>
+        <button class="btn danger hide" id="btn-cancel" onclick="cancelJob()">⏹ 安全停止</button>
+        <button class="btn" id="btn-refresh" onclick="refreshStatus()">↻ 刷新状态</button>
+      </div>
+
+      <!-- 6-step visual stepper -->
+      <div class="stepper" id="stepper">
+        <div class="step" data-k="prepare"><div class="s-top"><span class="s-ico">1</span><span>准备校验</span></div><div class="s-sub">等待开始</div></div>
+        <div class="step" data-k="snapshot"><div class="s-top"><span class="s-ico">2</span><span>只读快照</span></div><div class="s-sub">隔离读取</div></div>
+        <div class="step" data-k="index"><div class="s-top"><span class="s-ico">3</span><span>统计会话</span></div><div class="s-sub">估算总量</div></div>
+        <div class="step" data-k="process"><div class="s-top"><span class="s-ico">4</span><span>脱敏上传</span></div><div class="s-sub">批量推送</div></div>
+        <div class="step" data-k="media"><div class="s-top"><span class="s-ico">5</span><span>媒体对象</span></div><div class="s-sub">默认关闭</div></div>
+        <div class="step" data-k="save"><div class="s-top"><span class="s-ico">6</span><span>保存汇总</span></div><div class="s-sub">更新游标</div></div>
+      </div>
+
+      <!-- Primary progress bar -->
+      <div class="bar-block">
+        <div class="bar-meta">
+          <span class="bar-label" id="main-bar-label">就绪：点击「预览脱敏」先检查命中情况，或直接「立即增量同步」</span>
+          <span class="bar-pct" id="main-bar-pct">0.0%</span>
+        </div>
+        <div class="bar-track">
+          <div class="bar-fill" id="main-bar-fill"></div>
+        </div>
+      </div>
+
+      <!-- Sub-task progress bar -->
+      <div class="bar-block">
+        <div class="bar-meta">
+          <span class="bar-label" id="sub-bar-label" style="font-size:11.5px;color:var(--muted);font-weight:500">当前子项：-</span>
+          <span class="bar-pct" id="sub-bar-pct" style="font-size:11.5px;color:var(--muted)">-</span>
+        </div>
+        <div class="bar-track sub">
+          <div class="bar-fill sub" id="sub-bar-fill"></div>
+        </div>
+      </div>
+
+      <!-- Live human-readable detail -->
+      <div class="detail-banner" id="detail-banner">
+        <span id="detail-text">等待操作。同步期间会实时显示当前数据库分片、会话名、写入/更新/跳过统计、脱敏命中与预计剩余时间。</span>
+      </div>
+
+      <!-- 6 telemetry tiles -->
+      <div class="metrics-grid">
+        <div class="m-tile"><div class="mv" id="m-msgs">0 / -</div><div class="ml">已扫描 / 总量</div></div>
+        <div class="m-tile"><div class="mv" id="m-write">0 / 0 / 0</div><div class="ml">写入 / 更新 / 跳过</div></div>
+        <div class="m-tile"><div class="mv" id="m-rate">-</div><div class="ml">处理速率</div></div>
+        <div class="m-tile"><div class="mv" id="m-eta">-</div><div class="ml">预计剩余 (ETA)</div></div>
+        <div class="m-tile"><div class="mv" id="m-vt-red">0 / 0</div><div class="ml">语音转写 / 脱敏命中</div></div>
+        <div class="m-tile"><div class="mv" id="m-batch">0 / 0</div><div class="ml">上传批次 / 异常</div></div>
+      </div>
+
+      <!-- Redaction breakdown chips -->
+      <div class="chips hide" id="red-chips"></div>
+
+      <!-- Real-time execution log -->
+      <div class="log-toolbar">
+        <span style="font-size:12px;color:var(--muted);font-weight:600">实时执行日志</span>
+        <div class="log-toolbar-right">
+          <label class="chk" style="margin:0;font-size:11.5px;color:var(--muted)"><input type="checkbox" id="log-auto" checked> 自动滚动</label>
+          <button class="btn sm" onclick="copyLogs()">复制日志</button>
+          <button class="btn sm" onclick="clearLogView()">清空视图</button>
+          <button class="btn sm" onclick="toggleRawJson()">原始 JSON</button>
+        </div>
+      </div>
+      <div class="log-box" id="log-box">
+        <div class="log-ln"><span class="log-ts">--:--:--</span><span class="log-msg info">控制台已就绪，等待任务启动…</span></div>
+      </div>
+      <pre id="raw-json" class="hide" style="margin-top:10px">{}</pre>
+
+      <!-- Structured summary panels -->
+      <div class="summary-grid hide" id="summary-grid">
+        <div class="mini-card">
+          <h3>本次涉及消息最多的会话 (Top 10)</h3>
+          <div id="top-sessions"></div>
+        </div>
+        <div class="mini-card">
+          <h3>脱敏前后抽样对比（仅本地预览）</h3>
+          <div id="red-samples" style="max-height:220px;overflow:auto"></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -238,10 +547,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input type="text" id="l-cmd" placeholder="留空则使用 wechat-chat-export 管线" />
         <div class="btns">
           <button class="btn ok" onclick="saveCfg()">💾 保存路径</button>
-          <button class="btn" onclick="runDecrypt(false)">🔓 用缓存密钥解密刷新</button>
-          <button class="btn pri" onclick="runDecrypt(true)">🔑 提取密钥并解密（需退出微信）</button>
+          <button class="btn" id="btn-dec" onclick="runDecrypt(false)">🔓 用缓存密钥解密刷新</button>
+          <button class="btn pri" id="btn-dec-cap" onclick="runDecrypt(true)">🔑 提取密钥并解密（需退出微信）</button>
         </div>
-        <pre id="dec-out" style="margin-top:10px">默认同步不触碰微信进程；仅手动点击上方按钮才会调用解密。</pre>
+        <div id="dec-prog" class="hide" style="margin-top:10px">
+          <div class="bar-meta"><span class="bar-label" id="dec-prog-lbl">正在执行解密…</span><span class="bar-pct" id="dec-prog-elapsed">00:00</span></div>
+          <div class="bar-track sub"><div class="bar-fill running indet"></div></div>
+        </div>
+        <pre id="dec-out" style="margin-top:10px;max-height:200px">默认同步不触碰微信进程；仅手动点击上方按钮才会调用解密。</pre>
       </div>
       <div class="card">
         <h2>Whisper 离线语音转文字 & 每日询问提醒</h2>
@@ -297,13 +610,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 const CSRF = "__CSRF__";
 let CFG = null;
+let _pollTimer = null;
+let _lastJobId = "";
+let _lastLogSeq = 0;
+let _activeJobRunning = false;
+let _logLinesCache = [];
+let _lastJobResult = null;
+
+const RED_LABELS = {
+  phone: "手机号",
+  id_card: "身份证",
+  bank_card: "银行卡",
+  email: "邮箱",
+  password: "密码/口令",
+  api_key: "API密钥",
+  pem_key: "私钥",
+  jwt: "JWT令牌",
+  otp: "验证码",
+  url_query: "URL参数",
+  address: "门牌地址",
+  ipv4: "IPv4",
+  custom: "自定义词",
+};
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+
+function fmtSec(sec) {
+  if (sec == null || isNaN(sec) || sec < 0) return "-";
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const p = n => String(n).padStart(2, "0");
+  return h > 0 ? (p(h) + ":" + p(m) + ":" + p(r)) : (p(m) + ":" + p(r));
+}
 
 function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.style.display = "block";
   clearTimeout(window._t);
-  window._t = setTimeout(() => el.style.display = "none", 3600);
+  window._t = setTimeout(() => { el.style.display = "none"; }, 3800);
 }
 
 async function api(path, body) {
@@ -315,13 +662,12 @@ async function api(path, body) {
   return await res.json();
 }
 
+function switchTab(t) {
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.t === t));
+  document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "p-" + t));
+}
 document.querySelectorAll(".tab").forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-    document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById("p-" + btn.dataset.t).classList.add("active");
-  };
+  btn.onclick = () => switchTab(btn.dataset.t);
 });
 
 function fillForm(cfg) {
@@ -441,13 +787,239 @@ async function saveCfg() {
   else toast("保存失败: " + (r.error || ""));
 }
 
+function setBusyButtons(busy) {
+  ["btn-dry", "btn-sync", "btn-full", "btn-dec", "btn-dec-cap"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = busy;
+  });
+  document.getElementById("btn-cancel").classList.toggle("hide", !busy);
+}
+
+function renderSummary(res) {
+  const grid = document.getElementById("summary-grid");
+  if (!res || (!Array.isArray(res.top_sessions) && !Array.isArray(res.redaction_samples))) {
+    grid.classList.add("hide");
+    return;
+  }
+  const tops = res.top_sessions || [];
+  const samples = res.redaction_samples || [];
+  if (!tops.length && !samples.length) {
+    grid.classList.add("hide");
+    return;
+  }
+  grid.classList.remove("hide");
+  const maxCnt = Math.max(1, ...tops.map(x => Number(x.count || 0)));
+  document.getElementById("top-sessions").innerHTML = tops.length
+    ? tops.slice(0, 10).map(x => {
+        const pct = Math.max(2, Math.round((Number(x.count || 0) / maxCnt) * 100));
+        return `<div class="sess-bar"><span class="sess-name" title="${esc(x.name)}">${esc(x.name)}</span><div class="sess-track"><div class="sess-fill" style="width:${pct}%"></div></div><span class="sess-cnt">${Number(x.count || 0).toLocaleString()}</span></div>`;
+      }).join("")
+    : `<div class="note">暂无会话统计</div>`;
+
+  document.getElementById("red-samples").innerHTML = samples.length
+    ? `<table><thead><tr><th>会话</th><th>脱敏前</th><th>脱敏后</th></tr></thead><tbody>` +
+      samples.map(s => `<tr><td>${esc(s.session)}</td><td class="before-cell">${esc(s.before)}</td><td class="after-cell">${esc(s.after)}</td></tr>`).join("") +
+      `</tbody></table>`
+    : `<div class="note">未命中敏感信息，无需替换。</div>`;
+}
+
+function renderRedactionChips(hitsObj) {
+  const el = document.getElementById("red-chips");
+  const entries = Object.entries(hitsObj || {}).filter(([, v]) => Number(v) > 0);
+  if (!entries.length) {
+    el.classList.add("hide");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hide");
+  el.innerHTML = `<span class="note" style="align-self:center">脱敏命中明细：</span>` +
+    entries.map(([k, v]) => `<span class="chip">${esc(RED_LABELS[k] || k)} ${Number(v).toLocaleString()}</span>`).join("");
+}
+
+function renderJob(job) {
+  if (!job) return;
+  const isNew = job.job_id !== _lastJobId;
+  if (isNew) {
+    _lastJobId = job.job_id;
+    _lastLogSeq = 0;
+    _logLinesCache = [];
+    document.getElementById("log-box").innerHTML = "";
+  }
+
+  const running = job.status === "running";
+  const wasRunning = _activeJobRunning;
+  _activeJobRunning = running;
+  setBusyButtons(running);
+
+  document.getElementById("prog-title").textContent = job.title || "任务";
+  const badge = document.getElementById("prog-badge");
+  const stMap = { running: "进行中", done: "已完成", cancelled: "已安全停止", error: "执行出错" };
+  badge.className = "status-tag " + (job.status || "");
+  badge.textContent = stMap[job.status] || "空闲";
+
+  const m = job.metrics || {};
+  document.getElementById("prog-elapsed").textContent = "耗时 " + fmtSec(m.elapsed_sec || 0);
+
+  // Header live pill
+  const pill = document.getElementById("live-pill");
+  const pillDot = document.getElementById("live-dot");
+  const pillTxt = document.getElementById("live-pill-txt");
+  pill.classList.add("show");
+  pill.classList.remove("ok", "warn", "err");
+  pillDot.classList.toggle("pulse", running);
+  if (running) {
+    const pctTxt = job.indeterminate ? "执行中" : (Number(job.overall_pct || 0).toFixed(1) + "%");
+    const rateTxt = m.rate_msg_per_sec > 0 ? (" · " + Math.round(m.rate_msg_per_sec).toLocaleString() + " 条/秒") : "";
+    const etaTxt = m.eta_sec != null ? (" · 剩余 " + fmtSec(m.eta_sec)) : "";
+    pillTxt.textContent = `${job.phase_label || "运行中"} ${pctTxt}${rateTxt}${etaTxt}`;
+  } else if (job.status === "done") {
+    pill.classList.add("ok");
+    pillTxt.textContent = `${job.title} · 已完成`;
+  } else if (job.status === "cancelled") {
+    pill.classList.add("warn");
+    pillTxt.textContent = `${job.title} · 已停止`;
+  } else {
+    pill.classList.add("err");
+    pillTxt.textContent = `${job.title} · 有异常`;
+  }
+
+  // Stepper
+  const stepper = document.getElementById("stepper");
+  const steps = job.steps || [];
+  if (steps.length > 0) {
+    stepper.style.gridTemplateColumns = `repeat(${Math.min(6, Math.max(2, steps.length))}, 1fr)`;
+    stepper.innerHTML = steps.map((s, idx) => {
+      let ico = String(idx + 1);
+      if (s.status === "done") ico = "✓";
+      else if (s.status === "skipped") ico = "–";
+      else if (s.status === "error") ico = "!";
+      else if (s.status === "running") ico = "●";
+      return `<div class="step ${esc(s.status)}"><div class="s-top"><span class="s-ico">${ico}</span><span>${esc(s.label)}</span></div><div class="s-sub" title="${esc(s.detail || "")}">${esc(s.detail || (s.status === "pending" ? "待执行" : ""))}</div></div>`;
+    }).join("");
+  }
+
+  // Primary bar
+  const mainFill = document.getElementById("main-bar-fill");
+  const pctNum = Number(job.overall_pct || 0);
+  mainFill.className = "bar-fill";
+  if (running) {
+    mainFill.classList.add("running");
+    if (job.indeterminate) mainFill.classList.add("indet");
+  } else if (job.status === "done") mainFill.classList.add("done");
+  else if (job.status === "error") mainFill.classList.add("err");
+  else if (job.status === "cancelled") mainFill.classList.add("warn");
+  mainFill.style.width = job.indeterminate ? "36%" : (Math.max(0, Math.min(100, pctNum)).toFixed(1) + "%");
+  document.getElementById("main-bar-label").textContent = job.phase_label || "-";
+  document.getElementById("main-bar-pct").textContent = job.indeterminate ? "处理中…" : (pctNum.toFixed(1) + "%");
+
+  // Sub bar
+  const subFill = document.getElementById("sub-bar-fill");
+  const subPct = Number(job.phase_pct || 0);
+  subFill.className = "bar-fill sub" + (running ? " running" : "");
+  if (running && job.indeterminate) subFill.classList.add("indet");
+  subFill.style.width = job.indeterminate ? "36%" : (Math.max(0, Math.min(100, subPct)).toFixed(1) + "%");
+  document.getElementById("sub-bar-label").textContent = "当前子项：" + (job.current_item || job.phase_label || "-");
+  document.getElementById("sub-bar-pct").textContent = job.indeterminate ? "进行中" : (subPct.toFixed(1) + "%");
+
+  // Detail banner
+  const db = document.getElementById("detail-banner");
+  db.className = "detail-banner" + (job.status === "done" ? " ok" : job.status === "cancelled" ? " warn" : job.status === "error" ? " err" : "");
+  document.getElementById("detail-text").textContent = job.detail || "-";
+
+  // Telemetry tiles
+  const totMsgs = m.messages_total ? Number(m.messages_total).toLocaleString() : "-";
+  document.getElementById("m-msgs").textContent = `${Number(m.messages_scanned || 0).toLocaleString()} / ${totMsgs}`;
+  document.getElementById("m-write").textContent = `${Number(m.inserted || 0).toLocaleString()} / ${Number(m.updated || 0).toLocaleString()} / ${Number(m.skipped || 0).toLocaleString()}`;
+  document.getElementById("m-rate").textContent = m.rate_msg_per_sec > 0 ? (`${Math.round(m.rate_msg_per_sec).toLocaleString()} 条/秒`) : "-";
+  document.getElementById("m-eta").textContent = running ? (m.eta_sec != null ? fmtSec(m.eta_sec) : "计算中…") : (job.status === "done" ? "已完成" : "-");
+  document.getElementById("m-vt-red").textContent = `${Number(m.voice_transcripts || 0).toLocaleString()} / ${Number(m.redaction_hits_total || 0).toLocaleString()}`;
+  document.getElementById("m-batch").textContent = `${Number(m.batches_sent || 0).toLocaleString()} / ${Number(m.batches_failed || 0).toLocaleString()}`;
+
+  renderRedactionChips(m.redaction_hits || {});
+
+  // Append incremental log lines
+  const newLogs = job.logs || [];
+  if (newLogs.length > 0) {
+    const box = document.getElementById("log-box");
+    const frag = document.createDocumentFragment();
+    for (const ln of newLogs) {
+      if (ln.seq <= _lastLogSeq) continue;
+      _lastLogSeq = ln.seq;
+      _logLinesCache.push(`[${ln.ts}] ${ln.msg}`);
+      const row = document.createElement("div");
+      row.className = "log-ln";
+      row.innerHTML = `<span class="log-ts">${esc(ln.ts)}</span><span class="log-msg ${esc(ln.level || "info")}">${esc(ln.msg)}</span>`;
+      frag.appendChild(row);
+    }
+    box.appendChild(frag);
+    if (document.getElementById("log-auto").checked) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  // Mirror decrypt output
+  if (job.kind === "decrypt") {
+    document.getElementById("dec-prog").classList.toggle("hide", !running);
+    document.getElementById("dec-prog-lbl").textContent = job.detail || "正在执行解密…";
+    document.getElementById("dec-prog-elapsed").textContent = fmtSec(m.elapsed_sec || 0);
+    if (_logLinesCache.length) {
+      document.getElementById("dec-out").textContent = _logLinesCache.slice(-60).join("\n");
+    }
+  } else {
+    document.getElementById("dec-prog").classList.add("hide");
+  }
+
+  if (job.result) {
+    _lastJobResult = job.result;
+    document.getElementById("raw-json").textContent = JSON.stringify(job.result, null, 2);
+    renderSummary(job.result);
+  }
+
+  if (wasRunning && !running) {
+    if (job.status === "done") toast(`✅ ${job.title} 完成`);
+    else if (job.status === "cancelled") toast(`⏹ ${job.title} 已安全停止`);
+    else toast(`⚠️ ${job.title} 存在异常，请查看日志`);
+    refreshStatus();
+  }
+}
+
+function schedulePoll(ms) {
+  clearTimeout(_pollTimer);
+  _pollTimer = setTimeout(pollJob, ms);
+}
+
+async function pollJob() {
+  try {
+    const r = await api(`/api/jobs/current?since=${_lastLogSeq}`);
+    if (r && r.job) {
+      renderJob(r.job);
+      schedulePoll(r.job.status === "running" ? 280 : 3000);
+      return;
+    }
+  } catch (_) {}
+  schedulePoll(3000);
+}
+
 async function refreshStatus() {
   const r = await api("/api/status");
   document.getElementById("k-dec").textContent = r.local_decrypted_ok ? "已就绪" : "未找到";
+  document.getElementById("k-dec").className = "v " + (r.local_decrypted_ok ? "ok" : "warn");
+  document.getElementById("k-dec-sub").textContent = r.local_decrypted_dir ? r.local_decrypted_dir.split(/[\\/]/).pop() : "请在解密页配置";
   document.getElementById("sch-out").textContent = JSON.stringify(r.stt, null, 2);
+  if (r.last_sync_at) {
+    const d = new Date(r.last_sync_at * 1000);
+    document.getElementById("k-last-sub").textContent = "上次同步：" + d.toLocaleString();
+  }
+  if (!_lastJobResult && r.last_run_summary && Object.keys(r.last_run_summary).length > 0) {
+    renderSummary(r.last_run_summary);
+    document.getElementById("raw-json").textContent = JSON.stringify(r.last_run_summary, null, 2);
+  }
   if (r.server_status && !r.server_error) {
     document.getElementById("k-srv").textContent = "在线 ✓";
+    document.getElementById("k-srv").className = "v ok";
+    document.getElementById("k-srv-sub").textContent = "策略: " + (r.server_status.redaction_policy || "-");
     document.getElementById("k-msg").textContent = (r.server_status.messages || 0).toLocaleString();
+    document.getElementById("k-msg-sub").textContent = (r.server_status.sessions || 0).toLocaleString() + " 个会话";
     document.getElementById("k-disk").textContent = (r.server_status.disk_free_bytes / 1073741824).toFixed(1) + " GB";
     document.getElementById("srv-media-en").checked = !!(r.server_status.media_settings || {}).media_enabled;
     document.getElementById("srv-media-quota").value = (r.server_status.media_settings || {}).media_quota_mb || 1024;
@@ -455,17 +1027,45 @@ async function refreshStatus() {
     document.getElementById("key-out").textContent = JSON.stringify(r.keys || [], null, 2);
   } else {
     document.getElementById("k-srv").textContent = "未连接";
+    document.getElementById("k-srv").className = "v warn";
+    document.getElementById("k-srv-sub").textContent = r.server_error ? r.server_error.slice(0, 28) : "请配置地址与 Key";
     document.getElementById("srv-json").textContent = r.server_error || "尚未配置 Admin Key 或服务器不可达";
   }
 }
 
 async function runSync(dry, full) {
   await saveCfg();
-  document.getElementById("sync-out").textContent = dry ? "正在离线扫描并预演脱敏…" : "正在执行同步，请稍候…";
-  const r = await api("/api/sync", { dry_run: dry, full_rescan: full });
-  document.getElementById("sync-out").textContent = JSON.stringify(r, null, 2);
-  toast(r.ok ? (dry ? "预览完成" : "同步完成") : "存在错误，请查看日志");
-  refreshStatus();
+  const r = await api("/api/sync", { dry_run: dry, full_rescan: full, async: true });
+  if (!r.ok) {
+    toast(r.error || "启动失败");
+    return;
+  }
+  if (r.job) renderJob(r.job);
+  schedulePoll(200);
+}
+
+async function cancelJob() {
+  const r = await api("/api/jobs/cancel", { job_id: _lastJobId });
+  toast(r.ok ? "正在等待当前批次结束后安全停止…" : (r.error || "无法停止"));
+}
+
+function copyLogs() {
+  const text = _logLinesCache.join("\n");
+  if (!text) return toast("暂无日志");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast("日志已复制"));
+  } else {
+    toast("请手动选中日志复制");
+  }
+}
+
+function clearLogView() {
+  document.getElementById("log-box").innerHTML = "";
+  _logLinesCache = [];
+}
+
+function toggleRawJson() {
+  document.getElementById("raw-json").classList.toggle("hide");
 }
 
 async function testRedact() {
@@ -475,14 +1075,26 @@ async function testRedact() {
 
 async function pushServerRedaction(applyNow) {
   const pol = collectCfg().redaction;
-  const r = await api("/api/control", { action: applyNow ? "apply_redaction" : "set_redaction", policy: pol });
+  if (applyNow) {
+    const r = await api("/api/control", { action: "apply_redaction", policy: pol, async: true });
+    if (r.ok && r.job) {
+      renderJob(r.job);
+      switchTab("overview");
+      schedulePoll(250);
+      toast("已启动云端存量重跑脱敏任务");
+      return;
+    }
+    toast("失败: " + (r.error || ""));
+    return;
+  }
+  const r = await api("/api/control", { action: "set_redaction", policy: pol });
   document.getElementById("srv-json").textContent = JSON.stringify(r, null, 2);
   toast(r.ok !== false ? "服务器脱敏策略已更新" : ("失败: " + (r.error || "")));
   refreshStatus();
 }
 
 async function saveSrvMedia() {
-  const r = await api("/api/control", { action: "media_settings", media_enabled: document.getElementById("srv-media-en").checked, media_quota_mb: Number(document.getElementById("srv-media-quota").value) });
+  await api("/api/control", { action: "media_settings", media_enabled: document.getElementById("srv-media-en").checked, media_quota_mb: Number(document.getElementById("srv-media-quota").value) });
   toast("已提交服务器媒体设置"); refreshStatus();
 }
 
@@ -522,10 +1134,15 @@ async function createKey() {
 
 async function runDecrypt(capture) {
   await saveCfg();
-  document.getElementById("dec-out").textContent = "正在调用解密流程…";
-  const r = await api("/api/decrypt", { allow_key_capture: capture });
-  document.getElementById("dec-out").textContent = JSON.stringify(r, null, 2);
-  refreshStatus();
+  document.getElementById("dec-out").textContent = "正在启动解密任务…";
+  const r = await api("/api/decrypt", { allow_key_capture: capture, async: true });
+  if (r.ok && r.job) {
+    renderJob(r.job);
+    schedulePoll(250);
+  } else {
+    document.getElementById("dec-out").textContent = JSON.stringify(r, null, 2);
+    toast(r.error || "解密启动失败");
+  }
 }
 
 async function installSched() {
@@ -544,6 +1161,7 @@ async function removeSched() {
   const r = await api("/api/config");
   fillForm(r.config);
   refreshStatus();
+  pollJob();
 })();
 </script>
 </body>
@@ -569,8 +1187,91 @@ def _merge_keep_secrets(old_cfg: dict[str, Any], incoming: dict[str, Any]) -> di
     return merged
 
 
-def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = True) -> int:
+def _find_app_browser() -> str | None:
+    """Locate a Chromium-based browser capable of frameless standalone `--app=` windows."""
+    candidates: list[str] = []
+    if os.name == "nt":
+        for root in (
+            os.environ.get("ProgramFiles(x86)", ""),
+            os.environ.get("ProgramFiles", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+        ):
+            if root:
+                candidates.extend([
+                    os.path.join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    os.path.join(root, "Google", "Chrome", "Application", "chrome.exe"),
+                    os.path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ])
+    else:
+        for name in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser", "brave-browser"):
+            hit = shutil.which(name)
+            if hit:
+                return hit
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _launch_app_mode_browser(url: str) -> subprocess.Popen[Any] | None:
+    exe = _find_app_browser()
+    if not exe:
+        return None
+    profile_dir = config.default_config_dir() / "window-profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        exe,
+        f"--app={url}",
+        "--window-size=1180,840",
+        "--new-window",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    kw: dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        return subprocess.Popen(cmd, **kw)
+    except OSError:
+        return None
+
+
+def _try_run_pywebview(url: str, srv: ThreadingHTTPServer) -> bool:
+    """Use native WebView2/Cocoa/GTK window when pywebview is installed."""
+    try:
+        import webview  # type: ignore
+    except Exception:
+        return False
+
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        webview.create_window(
+            "微信云同步助手",
+            url=url,
+            width=1180,
+            height=840,
+            min_size=(920, 640),
+            background_color="#0b0f19",
+        )
+        webview.start()
+        return True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = True, window_mode: str = "auto") -> int:
     csrf = secrets.token_urlsafe(24)
+    job_mgr = jobs.JobManager()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -604,7 +1305,8 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
             if not self._check_local():
                 self._reply_json(403, {"error": "forbidden_host"})
                 return
-            path = urlsplit(self.path).path
+            parsed = urlsplit(self.path)
+            path = parsed.path
             if path == "/":
                 raw = HTML_PAGE.replace("__CSRF__", csrf).encode("utf-8")
                 self.send_response(200)
@@ -616,14 +1318,25 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
             if path == "/api/config":
                 self._reply_json(200, {"ok": True, "config": config.public_config_view(config.load_config())})
                 return
+            if path == "/api/jobs/current":
+                qs = parse_qs(parsed.query)
+                try:
+                    since = int((qs.get("since") or ["0"])[0])
+                except ValueError:
+                    since = 0
+                self._reply_json(200, {"ok": True, "job": job_mgr.snapshot(since_seq=since)})
+                return
             if path == "/api/status":
                 cfg = config.load_config()
+                st = config.load_state()
                 dec = wechat_local.find_decrypted_dir(cfg)
                 out: dict[str, Any] = {
                     "ok": True,
                     "local_decrypted_ok": dec is not None,
                     "local_decrypted_dir": str(dec) if dec else "",
                     "stt": voice_stt.stt_status(cfg),
+                    "last_sync_at": int(st.get("last_sync_at") or 0),
+                    "last_run_summary": st.get("last_run_summary") or {},
                     "server_status": None,
                     "keys": [],
                     "server_error": "",
@@ -654,19 +1367,76 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 out, hits = redaction.redact_text(str(body.get("text") or ""), body.get("policy"))
                 self._reply_json(200, {"output": out, "hits": hits})
                 return
+            if path == "/api/jobs/cancel":
+                self._reply_json(200, job_mgr.cancel(str(body.get("job_id") or "")))
+                return
             if path == "/api/sync":
-                res = sync_engine.run_sync(
-                    config.load_config(),
-                    dry_run=bool(body.get("dry_run", True)),
-                    full_rescan=bool(body.get("full_rescan", False)),
+                cfg = config.load_config()
+                dry = bool(body.get("dry_run", True))
+                full = bool(body.get("full_rescan", False))
+                if not body.get("async", False):
+                    res = sync_engine.run_sync(cfg, dry_run=dry, full_rescan=full)
+                    self._reply_json(200, res)
+                    return
+                use_snap = bool((cfg.get("local") or {}).get("snapshot_before_read", True))
+                media_en = bool(((cfg.get("scope") or {}).get("media_sync") or {}).get("enabled"))
+                title = "脱敏预演 (Dry-Run)" if dry else ("全量重扫校验同步" if full else "增量同步到云端")
+                steps = sync_engine.sync_steps_definition(dry_run=dry, use_snapshot=use_snap, media_enabled=media_en)
+                ok, payload = job_mgr.start(
+                    kind="preview" if dry else "sync",
+                    title=title,
+                    steps=steps,
+                    worker=lambda h: sync_engine.run_sync(cfg, dry_run=dry, full_rescan=full, job=h),
                 )
-                self._reply_json(200, res)
+                self._reply_json(200 if ok else 409, payload)
                 return
             if path == "/api/decrypt":
-                res = wechat_local.run_decrypt_pipeline(
-                    config.load_config(), allow_key_capture=bool(body.get("allow_key_capture", False))
+                cfg = config.load_config()
+                allow_cap = bool(body.get("allow_key_capture", False))
+                if not body.get("async", False):
+                    res = wechat_local.run_decrypt_pipeline(cfg, allow_key_capture=allow_cap)
+                    self._reply_json(200, res)
+                    return
+                steps = [
+                    {"key": "key_capture", "label": "提取密钥" if allow_cap else "跳过取钥"},
+                    {"key": "decrypt", "label": "解密数据库"},
+                    {"key": "verify", "label": "校验结果"},
+                ]
+
+                def _dec_worker(h: jobs.JobHandle) -> dict[str, Any]:
+                    h.update(indeterminate=True, overall_pct=20.0, phase_label="密钥与解密准备")
+                    if allow_cap:
+                        h.set_step("key_capture", "running", "请留意系统权限/微信提示")
+                    else:
+                        h.set_step("key_capture", "skipped", "使用缓存密钥")
+                    res = wechat_local.run_decrypt_pipeline(
+                        cfg,
+                        allow_key_capture=allow_cap,
+                        log_cb=lambda ln: h.log(ln, "info"),
+                        phase_cb=lambda ph, desc: (
+                            h.set_step("key_capture", "done", "密钥步骤完成") if ph == "decrypt" and allow_cap else None,
+                            h.set_step(ph if ph in ("key_capture", "decrypt") else "decrypt", "running", desc),
+                            h.update(phase=ph, phase_label=desc, detail=desc, indeterminate=True),
+                        ),
+                        cancel_event=h.cancel_event,
+                    )
+                    if res.get("ok"):
+                        h.set_step("decrypt", "done", "解密成功", 100.0)
+                        h.set_step("verify", "done", "已完成校验", 100.0)
+                        h.update(detail="解密完成，已可回到「总览与同步」刷新状态并开始同步。")
+                    elif res.get("cancelled"):
+                        h.set_step("decrypt", "skipped", "已停止")
+                    else:
+                        h.set_step("decrypt", "error", "存在错误")
+                    return res
+
+                ok, payload = job_mgr.start(
+                    kind="decrypt",
+                    title="提取密钥并解密数据库" if allow_cap else "使用缓存密钥解密刷新",
+                    steps=steps,
+                    worker=_dec_worker,
                 )
-                self._reply_json(200, res)
+                self._reply_json(200 if ok else 409, payload)
                 return
             if path == "/api/schedule":
                 act = body.get("action")
@@ -677,13 +1447,43 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 self._reply_json(200, res)
                 return
             if path == "/api/control":
-                cli = server_control.ServerClient(config.load_config())
+                cfg = config.load_config()
+                cli = server_control.ServerClient(cfg)
                 act = body.get("action")
                 try:
                     if act == "set_redaction":
                         res = cli.set_redaction(body.get("policy") or {})
                     elif act == "apply_redaction":
-                        res = cli.apply_redaction(body.get("policy"))
+                        pol = body.get("policy")
+                        if body.get("async", False):
+                            steps = [
+                                {"key": "submit", "label": "提交策略"},
+                                {"key": "rewrite", "label": "云端重跑脱敏"},
+                                {"key": "verify", "label": "完成确认"},
+                            ]
+
+                            def _red_worker(h: jobs.JobHandle) -> dict[str, Any]:
+                                h.set_step("submit", "done", "已发送策略", 100.0)
+                                h.set_step("rewrite", "running", "服务器正在重跑存量消息…")
+                                h.update(phase="rewrite", phase_label="云端存量重跑脱敏", indeterminate=True, detail="正在请求服务器对全部已存消息重新应用脱敏规则，请稍候…")
+                                h.log("向服务器发送存量重跑脱敏指令…", "info")
+                                out_r = cli.apply_redaction(pol)
+                                h.set_step("rewrite", "done", "服务器处理完成", 100.0)
+                                h.set_step("verify", "done", "已完成", 100.0)
+                                changed = out_r.get("updated") or out_r.get("changed") or 0
+                                h.update(detail=f"服务器存量重跑脱敏完成（处理更新 {changed} 条）。")
+                                h.log(f"服务器返回：{json.dumps(out_r, ensure_ascii=False)}", "ok")
+                                return out_r
+
+                            ok, payload = job_mgr.start(
+                                kind="apply_redaction",
+                                title="云端存量重跑脱敏",
+                                steps=steps,
+                                worker=_red_worker,
+                            )
+                            self._reply_json(200 if ok else 409, payload)
+                            return
+                        res = cli.apply_redaction(pol)
                     elif act == "media_settings":
                         res = cli.set_media_settings(body)
                     elif act == "delete_session":
@@ -719,10 +1519,31 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
 
     url = f"http://{host}:{port}"
     print(f"微信云同步助手控制台已启动: {url}", flush=True)
-    if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    mode = "none" if (not open_browser or window_mode == "none") else window_mode
+    if mode in ("auto", "native"):
+        if _try_run_pywebview(url, srv):
+            return 0
+        if mode == "native":
+            mode = "app"
+
+    win_proc = None
+    if mode in ("auto", "app"):
+        win_proc = _launch_app_mode_browser(url)
+        if win_proc is None:
+            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    elif mode == "browser":
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+
     try:
-        srv.serve_forever()
+        if win_proc is not None:
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            while win_proc.poll() is None:
+                time.sleep(0.4)
+            srv.shutdown()
+        else:
+            srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

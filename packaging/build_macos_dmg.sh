@@ -6,7 +6,7 @@ set -euo pipefail
 #   bash packaging/build_macos_dmg.sh [--version 1.0.0] [--out-dir ~/Desktop] [--install-app] [--no-dmg]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.0.0"
+VERSION="1.1.0"
 OUT_DIR="${HOME}/Desktop"
 INSTALL_APP=0
 MAKE_DMG=1
@@ -70,7 +70,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
-  <string>launcher</string>
+  <string>${APP_NAME}</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
@@ -79,28 +79,31 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 EOF
 
-cat > "$MACOS_DIR/launcher" <<'LAUNCHER_EOF'
+SWIFT_SHELL="$ROOT_DIR/packaging/macos/WeChatCloudSyncShell.swift"
+if command -v swiftc >/dev/null 2>&1 && [[ -f "$SWIFT_SHELL" ]]; then
+  echo "==> [2.5/5] Compiling native macOS WKWebView desktop shell (Swift)..."
+  mkdir -p "$BUILD_DIR/modcache"
+  swiftc -O -swift-version 5 -module-cache-path "$BUILD_DIR/modcache" -framework AppKit -framework WebKit -o "$MACOS_DIR/${APP_NAME}" "$SWIFT_SHELL"
+  chmod +x "$MACOS_DIR/${APP_NAME}"
+else
+  echo "==> [2.5/5] swiftc unavailable; falling back to standalone app-window launcher..."
+  cat > "$MACOS_DIR/${APP_NAME}" <<'LAUNCHER_EOF'
 #!/usr/bin/env bash
 set -uo pipefail
-
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 RES_DIR="$(cd "$(dirname "$0")/../Resources" && pwd)"
 HOME_DATA="${HOME}/.wechat-cloud-sync"
 LOG_FILE="${HOME_DATA}/app.log"
-URL="http://127.0.0.1:8799"
 mkdir -p "$HOME_DATA"
-
-# Single-instance check: if local console is already listening, simply open browser.
-if curl -fsS -m 1 "${URL}/api/config" >/dev/null 2>&1; then
-  open "$URL"
-  exit 0
-fi
-
-# Prefer venv containing zstandard + jieba if available
 PY=""
 shopt -s nullglob
 VOL_PY=(/Volumes/*/02-微信工具与数据/WeChatExport/.venv/bin/python /Volumes/*/WeChatExport/.venv/bin/python)
@@ -111,28 +114,18 @@ for cand in \
   "${VOL_PY[@]}" \
   "$HOME/WeChatExport/.venv/bin/python" \
   "$(command -v python3 || true)"; do
-  if [[ -n "$cand" && -x "$cand" ]]; then
-    PY="$cand"
-    break
-  fi
+  if [[ -n "$cand" && -x "$cand" ]]; then PY="$cand"; break; fi
 done
-
 if [[ -z "$PY" ]]; then
-  osascript -e 'display alert "未找到 Python 3" message "请先安装 Python 3.10+（例如 brew install python3）后再打开微信云同步助手。"' >/dev/null 2>&1 || true
+  osascript -e 'display alert "未找到 Python 3" message "请先安装 Python 3.10+ 后再打开微信云同步助手。"' >/dev/null 2>&1 || true
   exit 1
 fi
-
 echo "=== Launch $(date) py=${PY} ===" >> "$LOG_FILE"
-nohup "$PY" "$RES_DIR/assistant/cli.py" ui --port 8799 >> "$LOG_FILE" 2>&1 &
-PID=$!
-sleep 0.9
-if ! kill -0 "$PID" 2>/dev/null; then
-  osascript -e "display alert \"微信云同步助手启动失败\" message \"请查看日志：${LOG_FILE}\"" >/dev/null 2>&1 || true
-  exit 1
-fi
+nohup "$PY" "$RES_DIR/assistant/cli.py" ui --mode app --port 8799 >> "$LOG_FILE" 2>&1 &
 exit 0
 LAUNCHER_EOF
-chmod +x "$MACOS_DIR/launcher"
+  chmod +x "$MACOS_DIR/${APP_NAME}"
+fi
 
 echo "==> [3/5] Ad-hoc signing ${APP_NAME}.app..."
 codesign --force --deep --sign - "$APP_DIR"
@@ -158,8 +151,8 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
 2. 首次打开若 macOS 提示“无法验证开发者”，请在终端执行：
    xattr -cr /Applications/WeChatCloudSync.app
    或前往「系统设置 -> 隐私与安全性」点击「仍要打开」。
-3. 打开后会自动在浏览器打开本地控制台：http://127.0.0.1:8799
-   （所有配置与密钥仅保存于本机 ~/.wechat-cloud-sync/config.json，权限 0600。）
+3. 双击打开后将弹出独立原生桌面窗口（无需浏览器标签页，内置实时进度条、步骤状态、速率/ETA 与执行日志）。
+   所有配置与密钥仅保存于本机 ~/.wechat-cloud-sync/config.json（权限 0600）。
 4. 如需更高性能中文分词与 zstd 解压，推荐通过一键安装脚本安装 .venv：
    gh api repos/Borry5/wechat-cloud-sync/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 TXT

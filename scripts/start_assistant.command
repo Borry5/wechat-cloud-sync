@@ -21,4 +21,4 @@ if [[ -z "$PY" ]]; then
   echo "未找到 python3，请先安装 Python 3.10+"
   exit 1
 fi
-exec "$PY" assistant/cli.py ui
+exec "$PY" assistant/cli.py ui --mode app

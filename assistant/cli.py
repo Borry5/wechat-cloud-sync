@@ -29,9 +29,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="WeChat Cloud Sync & MCP Local Assistant")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_ui = sub.add_parser("ui", help="Launch local Web Console (127.0.0.1)")
+    p_ui = sub.add_parser("ui", help="Launch local Desktop Console (127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8799)
     p_ui.add_argument("--no-open", action="store_true")
+    p_ui.add_argument("--mode", choices=["auto", "native", "app", "browser", "none"], default="auto")
 
     p_prev = sub.add_parser("preview", help="Dry-run scan and redaction preview (uploads nothing)")
     p_prev.add_argument("--full", action="store_true")
@@ -70,7 +71,8 @@ def main() -> int:
     cfg = config.load_config()
 
     if args.cmd == "ui":
-        return web_ui.serve_ui(port=args.port, open_browser=not args.no_open)
+        mode = "none" if args.no_open else args.mode
+        return web_ui.serve_ui(port=args.port, open_browser=(mode != "none"), window_mode=mode)
     if args.cmd == "preview":
         _print_json(sync_engine.run_sync(cfg, dry_run=True, full_rescan=args.full, max_messages=args.limit))
         return 0

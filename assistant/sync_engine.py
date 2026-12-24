@@ -146,18 +146,68 @@ def _date_floor_ts(date_str: str) -> int:
         return 0
 
 
-def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = False, max_messages: int = 0) -> dict[str, Any]:
-    """Run standard offline-safe pipeline: snapshot -> incremental extract -> redact -> tokenize -> (optional) upload."""
-    t0 = time.time()
-    dec_dir = wechat_local.find_decrypted_dir(cfg)
-    if not dec_dir:
-        return {"ok": False, "error": "未找到已解密的微信数据库目录（请先在「解密与提醒」或高级设置中配置 decrypted_dir / export_home）"}
+def _fmt_bytes(num: int) -> str:
+    n = float(max(0, num))
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
 
-    st = config.load_state()
-    cursors = {} if full_rescan else dict(st.get("cursors") or {})
+
+def sync_steps_definition(*, dry_run: bool, use_snapshot: bool, media_enabled: bool) -> list[dict[str, str]]:
+    return [
+        {"key": "prepare", "label": "准备校验"},
+        {"key": "snapshot", "label": "只读快照" if use_snapshot else "直接只读"},
+        {"key": "index", "label": "统计会话"},
+        {"key": "process", "label": "预演脱敏" if dry_run else "扫描脱敏与上传"},
+        {"key": "media", "label": "媒体对象" if (media_enabled and not dry_run) else "媒体(跳过)"},
+        {"key": "save", "label": "保存汇总"},
+    ]
+
+
+def run_sync(
+    cfg: dict[str, Any],
+    *,
+    dry_run: bool = True,
+    full_rescan: bool = False,
+    max_messages: int = 0,
+    job: Any | None = None,
+) -> dict[str, Any]:
+    """Run standard offline-safe pipeline: snapshot -> index -> extract -> redact -> tokenize -> upload."""
+    t0 = time.time()
     local_cfg = cfg.get("local") or {}
     srv_cfg = cfg.get("server") or {}
     scope_cfg = cfg.get("scope") or {}
+    use_snapshot = bool(local_cfg.get("snapshot_before_read", True))
+    media_cfg = scope_cfg.get("media_sync") or {}
+    media_enabled = bool(media_cfg.get("enabled")) and not dry_run
+
+    def _check_cancel() -> None:
+        if job is not None:
+            job.check_cancelled()
+
+    def _log(msg: str, level: str = "info") -> None:
+        if job is not None:
+            job.log(msg, level)
+
+    def _step(key: str, status: str, detail: str = "", pct: float | None = None) -> None:
+        if job is not None:
+            job.set_step(key, status, detail, pct)
+
+    def _upd(**kw: Any) -> None:
+        if job is not None:
+            job.update(**kw)
+
+    _step("prepare", "running", "检查解密库与配置")
+    _upd(phase="preparing", phase_label="准备与校验", overall_pct=1.0, phase_pct=20.0, detail="正在检查本地已解密数据库与服务器配置…")
+
+    dec_dir = wechat_local.find_decrypted_dir(cfg)
+    if not dec_dir:
+        return {"ok": False, "error": "未找到已解密的微信数据库目录（请先在「解密 · 语音 · 提醒」或高级设置中配置 decrypted_dir / export_home）"}
+
+    st = config.load_state()
+    cursors = {} if full_rescan else dict(st.get("cursors") or {})
     red_pol = redaction.normalize_policy(cfg.get("redaction"))
     use_pseudo = bool(red_pol.get("enabled") and red_pol.get("pseudonymize_contacts"))
     include_vt = bool(scope_cfg.get("include_voice_transcripts", True))
@@ -168,19 +218,68 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
     source_host = platform.node()[:64]
 
     client = None if dry_run else server_control.ServerClient(cfg)
-    exp_home = Path(str(local_cfg.get("export_home") or "")).expanduser()
-    whisper_map = wechat_local.load_whisper_cache(exp_home) if include_vt else {}
+    if not dry_run:
+        mode_lbl = "全量重扫校验" if full_rescan else "增量同步"
+        _log(f"模式：{mode_lbl} · 批大小 {batch_size} · 节流 {int(throttle_sec * 1000)}ms · 脱敏：{redaction.policy_summary(red_pol)}")
+    else:
+        _log(f"模式：脱敏预演 (Dry-Run，不上传任何数据) · 脱敏：{redaction.policy_summary(red_pol)}")
+    if not _HAS_JIEBA:
+        _log("未检测到 jieba，已自动启用纯标准库二元分词", "warn")
+    _step("prepare", "done", f"解密库就绪 ({dec_dir.name})", 100.0)
+    _check_cancel()
 
     snap_ctx = None
     read_dir = dec_dir
-    if bool(local_cfg.get("snapshot_before_read", True)):
-        read_dir, snap_ctx = wechat_local.snapshot_db_dir(dec_dir)
+    if use_snapshot:
+        _step("snapshot", "running", "复制只读快照…", 0.0)
+        _upd(phase="snapshot", phase_label="创建只读快照", overall_pct=2.0, phase_pct=0.0, detail="正在复制本地已解密数据库到临时只读快照（不触碰运行中的微信）…")
+        _log("开始复制只读快照（反封号隔离读取）…")
+        last_snap_ui = 0.0
+
+        def _snap_cb(info: dict[str, Any]) -> None:
+            nonlocal last_snap_ui
+            now_m = time.monotonic()
+            bt = max(1, int(info["bytes_total"]))
+            bd = int(info["bytes_done"])
+            pct = min(100.0, (bd / bt) * 100.0)
+            if pct < 100.0 and (now_m - last_snap_ui) < 0.12:
+                return
+            last_snap_ui = now_m
+            _step("snapshot", "running", f"{info['files_done']}/{info['files_total']} 个文件", pct)
+            _upd(
+                overall_pct=2.0 + (pct * 0.08),
+                phase_pct=pct,
+                current_item=str(info["file"]),
+                detail=f"正在复制 {info['file']} · {_fmt_bytes(bd)} / {_fmt_bytes(bt)}（{pct:.0f}%）",
+                metrics={
+                    "files_done": int(info["files_done"]),
+                    "files_total": int(info["files_total"]),
+                    "bytes_done": bd,
+                    "bytes_total": int(info["bytes_total"]),
+                },
+            )
+
+        try:
+            read_dir, snap_ctx = wechat_local.snapshot_db_dir(
+                dec_dir,
+                progress_cb=_snap_cb if job is not None else None,
+                cancel_event=job.cancel_event if job is not None else None,
+            )
+        except InterruptedError:
+            return {"ok": False, "cancelled": True, "detail": "在创建只读快照阶段已安全停止。"}
+        _step("snapshot", "done", "只读快照已完成", 100.0)
+        _log("只读快照创建完成", "ok")
+    else:
+        _step("snapshot", "skipped", "已禁用快照", 100.0)
+        _upd(overall_pct=10.0)
 
     total_scanned = 0
     total_inserted = 0
     total_updated = 0
     total_skipped = 0
     total_vt = 0
+    batches_sent = 0
+    batches_failed = 0
     red_hit_totals: Counter[str] = Counter()
     samples: list[dict[str, str]] = []
     session_counts: Counter[str] = Counter()
@@ -188,30 +287,178 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
     buffers: dict[str, list[dict[str, Any]]] = defaultdict(list)
     session_metas: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
+    cancelled_mid_run = False
+    total_expected = 0
+    scan_t0 = time.monotonic()
+    last_ui_push = 0.0
+    cur_db_label = ""
+    cur_session_label = ""
+    db_index_now = 0
+    db_total_now = 0
+
+    def _emit_scan_progress(force: bool = False, extra_detail: str = "") -> None:
+        nonlocal last_ui_push
+        if job is None:
+            return
+        now_m = time.monotonic()
+        if not force and (now_m - last_ui_push) < 0.14:
+            return
+        last_ui_push = now_m
+        elapsed_scan = max(0.05, now_m - scan_t0)
+        rate = total_scanned / elapsed_scan
+        denom = max(1, total_expected) if total_expected > 0 else max(1, total_scanned)
+        phase_pct = min(99.9, (total_scanned / denom) * 100.0) if total_expected > 0 else 0.0
+        if max_messages > 0:
+            cap = min(max_messages, total_expected) if total_expected > 0 else max_messages
+            phase_pct = min(100.0, (total_scanned / max(1, cap)) * 100.0)
+        span_end = 92.0 if media_enabled else 98.0
+        overall_pct = 15.0 + (phase_pct / 100.0) * (span_end - 15.0)
+        rem_total = (min(max_messages, total_expected) if (max_messages > 0 and total_expected > 0) else total_expected)
+        eta_sec = int(max(0.0, (rem_total - total_scanned) / rate)) if (rem_total > total_scanned and rate > 1.0) else None
+        action_txt = "预演脱敏" if dry_run else "扫描脱敏与批量上传"
+        item_txt = f"{cur_db_label}" + (f" · {cur_session_label}" if cur_session_label else "")
+        det = extra_detail or (
+            f"已处理 {total_scanned:,} / {rem_total:,} 条"
+            + ("" if dry_run else f" · 写入 {total_inserted:,} / 更新 {total_updated:,} / 跳过 {total_skipped:,}")
+            + f" · 脱敏命中 {sum(red_hit_totals.values()):,} 处"
+        )
+        _step("process", "running", f"{phase_pct:.0f}%", phase_pct)
+        _upd(
+            phase="scanning",
+            phase_label=action_txt,
+            overall_pct=overall_pct,
+            phase_pct=phase_pct,
+            indeterminate=(rem_total == 0 and total_scanned > 0),
+            current_item=item_txt,
+            detail=det,
+            metrics={
+                "dbs_done": max(0, db_index_now - 1),
+                "dbs_total": db_total_now,
+                "sessions_done": len(session_counts),
+                "messages_scanned": total_scanned,
+                "messages_total": rem_total,
+                "batches_sent": batches_sent,
+                "batches_failed": batches_failed,
+                "inserted": total_inserted,
+                "updated": total_updated,
+                "skipped": total_skipped,
+                "voice_transcripts": total_vt,
+                "redaction_hits_total": sum(red_hit_totals.values()),
+                "redaction_hits": dict(red_hit_totals),
+                "rate_msg_per_sec": round(rate, 1),
+                "eta_sec": eta_sec,
+            },
+        )
 
     def _flush(sid_key: str) -> None:
-        nonlocal total_inserted, total_updated, total_skipped
+        nonlocal total_inserted, total_updated, total_skipped, batches_sent, batches_failed
         buf = buffers.get(sid_key)
         if not buf or dry_run or client is None:
             if buf:
                 buf.clear()
             return
+        n_items = len(buf)
+        sess_name = str(session_metas[sid_key].get("display_name") or sid_key)
+        bt0 = time.monotonic()
         try:
             res = client.upload_batch(session_metas[sid_key], buf, enforce_srv, source_host)
-            total_inserted += int(res.get("inserted") or 0)
-            total_updated += int(res.get("updated") or 0)
-            total_skipped += int(res.get("skipped") or 0)
+            ins = int(res.get("inserted") or 0)
+            upd = int(res.get("updated") or 0)
+            skp = int(res.get("skipped") or 0)
+            total_inserted += ins
+            total_updated += upd
+            total_skipped += skp
+            batches_sent += 1
+            b_ms = int((time.monotonic() - bt0) * 1000)
+            if batches_sent <= 5 or batches_sent % 10 == 0 or b_ms >= 2500:
+                lvl = "warn" if b_ms >= 2500 else "info"
+                _log(f"批次 #{batches_sent} · {sess_name}（{n_items} 条）→ 写入 {ins} / 更新 {upd} / 跳过 {skp}（{b_ms} ms）", lvl)
         except Exception as exc:
-            errors.append(f"{sid_key}: {exc}")
+            batches_failed += 1
+            err_s = f"{sess_name}({sid_key}): {exc}"
+            errors.append(err_s)
+            _log(f"批次推送失败：{err_s}", "err")
         finally:
             buf.clear()
+        _emit_scan_progress(force=False)
         if throttle_sec > 0:
-            time.sleep(throttle_sec)
+            if job is not None:
+                job.cancel_event.wait(throttle_sec)
+            else:
+                time.sleep(throttle_sec)
 
     try:
+        _step("index", "running", "加载联系人与语音缓存", 10.0)
+        _upd(phase="indexing", phase_label="统计会话与待同步消息", overall_pct=10.5, phase_pct=10.0, detail="正在加载联系人、白/黑名单与 Whisper 缓存…")
+        exp_home = Path(str(local_cfg.get("export_home") or "")).expanduser()
+        whisper_map = wechat_local.load_whisper_cache(exp_home) if include_vt else {}
+        if include_vt and whisper_map:
+            _log(f"已加载本地 Whisper 缓存：{len(whisper_map):,} 条语音转写")
         my_wxid = wechat_local.detect_my_wxid(read_dir)
         contacts = wechat_local.load_contacts(read_dir)
         allowed = filter_sessions(contacts, read_dir, cfg)
+        _log(f"联系人 {len(contacts):,} 个 · 符合范围规则会话上限 {len(allowed):,} 个")
+
+        def _idx_cb(info: dict[str, Any]) -> None:
+            tot_db = max(1, int(info["dbs_total"]))
+            done_db = int(info["dbs_done"])
+            pct = 15.0 + (done_db / tot_db) * 85.0
+            _step("index", "running", f"{done_db}/{tot_db} 分片", pct)
+            _upd(
+                overall_pct=10.0 + (pct / 100.0) * 5.0,
+                phase_pct=pct,
+                current_item=str(info["db_name"]),
+                detail=f"正在统计 {info['db_name']}（{done_db}/{tot_db}）· 累计待处理 {int(info['total_messages']):,} 条 / {int(info['matched_sessions']):,} 个会话",
+                metrics={
+                    "dbs_done": done_db,
+                    "dbs_total": tot_db,
+                    "sessions_matched": int(info["matched_sessions"]),
+                    "messages_total": int(info["total_messages"]),
+                },
+            )
+
+        try:
+            plan = wechat_local.count_messages_plan(
+                read_dir,
+                my_wxid,
+                contacts,
+                allowed_sessions=allowed,
+                cursors=cursors,
+                date_from_ts=date_floor,
+                progress_cb=_idx_cb if job is not None else None,
+                cancel_event=job.cancel_event if job is not None else None,
+            )
+        except InterruptedError:
+            return {"ok": False, "cancelled": True, "detail": "在统计会话阶段已安全停止。"}
+
+        total_expected = int(plan["total_messages"])
+        db_total_now = len(plan["dbs"])
+        _step("index", "done", f"{plan['matched_sessions']} 会话 / {total_expected:,} 条", 100.0)
+        _log(f"统计完成：{db_total_now} 个消息分片 · {plan['matched_sessions']:,} 个有待同步消息的会话 · 共 {total_expected:,} 条消息", "ok")
+
+        _step("process", "running", "0%", 0.0)
+        scan_t0 = time.monotonic()
+        _upd(
+            phase="scanning",
+            phase_label="预演脱敏" if dry_run else "扫描脱敏与批量上传",
+            overall_pct=15.0,
+            phase_pct=0.0,
+            detail="开始逐分片读取、脱敏与分词…",
+            metrics={
+                "dbs_done": 0,
+                "dbs_total": db_total_now,
+                "sessions_matched": int(plan["matched_sessions"]),
+                "messages_total": min(max_messages, total_expected) if (max_messages > 0 and total_expected > 0) else total_expected,
+            },
+        )
+
+        def _db_cb(idx: int, tot: int, name: str) -> None:
+            nonlocal cur_db_label, db_index_now, db_total_now
+            db_index_now = idx
+            db_total_now = tot
+            cur_db_label = f"{name} ({idx}/{tot})"
+            _log(f"正在处理消息分片 {name} ({idx}/{tot})")
+            _emit_scan_progress(force=True)
 
         for cmeta, msg in wechat_local.iter_messages(
             read_dir,
@@ -222,7 +469,12 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
             date_from_ts=date_floor,
             include_vt=include_vt,
             whisper_map=whisper_map,
+            db_cb=_db_cb if job is not None else None,
         ):
+            if job is not None and job.is_cancelled:
+                cancelled_mid_run = True
+                break
+
             raw_wxid = str(cmeta["username"])
             kind = str(cmeta.get("kind") or "私聊")
             if use_pseudo:
@@ -239,6 +491,7 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
                 pub_nick = str(cmeta.get("nick") or "")
                 sender_name = str(msg["sender_name"])
                 sender_id = str(msg["sender_id"])
+            cur_session_label = pub_disp
 
             if pub_sid not in session_metas:
                 session_metas[pub_sid] = {
@@ -295,25 +548,55 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
 
             if len(buffers[pub_sid]) >= batch_size:
                 _flush(pub_sid)
+            elif total_scanned % 250 == 0:
+                _emit_scan_progress(force=False)
 
             if max_messages > 0 and total_scanned >= max_messages:
                 break
 
-        for sid_key in list(buffers.keys()):
-            _flush(sid_key)
+        if not cancelled_mid_run:
+            for sid_key in list(buffers.keys()):
+                if job is not None and job.is_cancelled:
+                    cancelled_mid_run = True
+                    break
+                _flush(sid_key)
+        else:
+            for buf in buffers.values():
+                buf.clear()
+
+        if cancelled_mid_run:
+            _step("process", "skipped", f"已处理 {total_scanned:,} 条后停止")
+            _log(f"已安全停止：本次已扫描 {total_scanned:,} 条，已安全写入 {total_inserted:,} 条（本地游标未推进，下次同步自动幂等续传）", "warn")
+        else:
+            _step("process", "done", f"{total_scanned:,} 条完成", 100.0)
+            _emit_scan_progress(force=True)
+            _log(
+                f"消息处理完成：扫描 {total_scanned:,} 条 · 语音转写 {total_vt:,} 条 · 脱敏命中 {sum(red_hit_totals.values()):,} 处"
+                + ("" if dry_run else f" · 写入 {total_inserted:,} / 更新 {total_updated:,} / 跳过 {total_skipped:,}"),
+                "ok" if not errors else "warn",
+            )
 
         # Optional media upload (DEFAULT OFF)
-        media_summary = {"enabled": False, "uploaded": 0, "skipped": 0}
-        media_cfg = scope_cfg.get("media_sync") or {}
-        if bool(media_cfg.get("enabled")) and not dry_run and client is not None:
-            media_summary = _sync_optional_media(client, exp_home, media_cfg, errors)
+        media_summary: dict[str, Any] = {"enabled": False, "uploaded": 0, "skipped": 0}
+        if media_enabled and client is not None and not cancelled_mid_run:
+            _step("media", "running", "扫描导出媒体文件…", 0.0)
+            _upd(phase="media", phase_label="上传可选媒体对象", overall_pct=92.0, phase_pct=0.0, detail="正在检查 exports/ 目录下的可选媒体文件…")
+            media_summary = _sync_optional_media(client, exp_home, media_cfg, errors, job=job)
+            if media_summary.get("cancelled"):
+                cancelled_mid_run = True
+                _step("media", "skipped", "已停止")
+            else:
+                _step("media", "done", f"上传 {media_summary.get('uploaded', 0)} 个", 100.0)
+        else:
+            _step("media", "skipped", "默认关闭" if not bool(media_cfg.get("enabled")) else ("预演跳过" if dry_run else "已停止"), 100.0)
     finally:
         if snap_ctx is not None:
             snap_ctx.cleanup()
 
     elapsed = round(time.time() - t0, 2)
     summary = {
-        "ok": len(errors) == 0,
+        "ok": (not cancelled_mid_run) and len(errors) == 0,
+        "cancelled": cancelled_mid_run,
         "dry_run": dry_run,
         "decrypted_dir": str(dec_dir),
         "elapsed_sec": elapsed,
@@ -321,7 +604,10 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
         "redaction_summary": redaction.policy_summary(red_pol),
         "sessions_matched": len(session_counts),
         "messages_scanned": total_scanned,
+        "messages_expected": total_expected,
         "voice_transcripts_included": total_vt,
+        "batches_sent": batches_sent,
+        "batches_failed": batches_failed,
         "inserted": total_inserted,
         "updated": total_updated,
         "skipped": total_skipped,
@@ -332,15 +618,43 @@ def run_sync(cfg: dict[str, Any], *, dry_run: bool = True, full_rescan: bool = F
         "errors": errors[:20],
     }
 
+    if cancelled_mid_run:
+        summary["detail"] = f"已安全停止：扫描 {total_scanned:,} 条，已推送写入 {total_inserted:,} 条；未推进本地游标，下次同步会自动跳过已落库记录。"
+        return summary
+
+    _step("save", "running", "写入本地游标与汇总", 60.0)
+    _upd(phase="saving", phase_label="保存状态与游标", overall_pct=99.0, phase_pct=60.0, detail="正在写入同步游标与运行汇总…")
     if not dry_run and not errors:
         st["cursors"] = session_max_ts
         st["last_sync_at"] = int(time.time())
         st["last_run_summary"] = summary
         config.save_state(st)
+        _step("save", "done", "游标已更新", 100.0)
+        _log("已更新本地增量游标与同步汇总", "ok")
+    else:
+        _step("save", "done" if dry_run else "error", "预演不改游标" if dry_run else "有错误未推进游标", 100.0)
+
+    _upd(
+        overall_pct=100.0,
+        phase_pct=100.0,
+        detail=(
+            f"预演完成：扫描 {total_scanned:,} 条 · 命中脱敏 {sum(red_hit_totals.values()):,} 处 · 耗时 {elapsed}s"
+            if dry_run
+            else f"同步完成：写入 {total_inserted:,} / 更新 {total_updated:,} / 跳过 {total_skipped:,} 条 · 耗时 {elapsed}s"
+        ),
+        metrics={"dbs_done": db_total_now, "dbs_total": db_total_now, "eta_sec": 0},
+    )
     return summary
 
 
-def _sync_optional_media(client: server_control.ServerClient, exp_home: Path, media_cfg: dict[str, Any], errors: list[str]) -> dict[str, Any]:
+def _sync_optional_media(
+    client: server_control.ServerClient,
+    exp_home: Path,
+    media_cfg: dict[str, Any],
+    errors: list[str],
+    *,
+    job: Any | None = None,
+) -> dict[str, Any]:
     """Upload exported media files only when explicitly enabled, honoring strict size & quota caps."""
     ext_map = {
         "images": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic"},
@@ -362,20 +676,29 @@ def _sync_optional_media(client: server_control.ServerClient, exp_home: Path, me
     if not exp_dir.is_dir():
         return {"enabled": True, "uploaded": 0, "skipped": 0, "note": "无 exports 目录"}
 
+    candidates = [fp for fp in sorted(exp_dir.rglob("*")) if fp.is_file() and not fp.name.startswith("._") and fp.suffix.lower() in allowed_exts]
+    total_files = len(candidates)
     uploaded = 0
     skipped = 0
     sent_bytes = 0
-    for fp in sorted(exp_dir.rglob("*")):
-        if not fp.is_file() or fp.name.startswith("._"):
-            continue
-        ext = fp.suffix.lower()
-        if ext not in allowed_exts:
-            continue
+    for idx, fp in enumerate(candidates, start=1):
+        if job is not None and job.is_cancelled:
+            return {"enabled": True, "cancelled": True, "uploaded": uploaded, "skipped": skipped, "bytes": sent_bytes}
         sz = fp.stat().st_size
+        if job is not None:
+            pct = (idx / max(1, total_files)) * 100.0
+            job.set_step("media", "running", f"{idx}/{total_files}", pct)
+            job.update(
+                overall_pct=92.0 + (pct / 100.0) * 6.0,
+                phase_pct=pct,
+                current_item=fp.name,
+                detail=f"媒体上传 {idx}/{total_files} · {fp.name}（{_fmt_bytes(sent_bytes)}）",
+                metrics={"media_done": idx - 1, "media_total": total_files, "media_uploaded": uploaded, "media_skipped": skipped, "media_bytes": sent_bytes},
+            )
         if sz == 0 or sz > max_bytes or (sent_bytes + sz) > quota_bytes:
             skipped += 1
             continue
-        kind = next((k for k, exts in ext_map.items() if ext in exts), "files")
+        kind = next((k for k, exts in ext_map.items() if fp.suffix.lower() in exts), "files")
         srv_kind = {"images": "image", "files": "file", "archives": "archive", "video": "video", "audio": "audio"}[kind]
         mime = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
         try:
@@ -384,6 +707,8 @@ def _sync_optional_media(client: server_control.ServerClient, exp_home: Path, me
             sent_bytes += sz
         except Exception as exc:
             errors.append(f"media:{fp.name}: {exc}")
+            if job is not None:
+                job.log(f"媒体上传失败：{fp.name} ({exc})", "err")
             if "media_disabled" in str(exc) or "quota" in str(exc) or "disk" in str(exc):
                 break
     return {"enabled": True, "uploaded": uploaded, "skipped": skipped, "bytes": sent_bytes}

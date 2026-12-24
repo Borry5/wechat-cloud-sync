@@ -24,7 +24,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 TYPE_NAMES = {
     1: "文本消息",
@@ -93,17 +93,23 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def snapshot_db_dir(dec_dir: Path) -> tuple[Path, tempfile.TemporaryDirectory[str]]:
+def snapshot_db_dir(
+    dec_dir: Path,
+    *,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: Any | None = None,
+) -> tuple[Path, tempfile.TemporaryDirectory[str]]:
     """Copy SQLite DB files (plus WAL/SHM) into a read-only temp snapshot to avoid lock contention."""
     td = tempfile.TemporaryDirectory(prefix="wx_sync_snap_")
     snap = Path(td.name)
+    plan: list[tuple[Path, Path, int]] = []
+    total_bytes = 0
     for sub in ("contact", "session", "message"):
         src_sub = dec_dir / sub
         if not src_sub.is_dir():
             continue
         dst_sub = snap / sub
-        dst_sub.mkdir(parents=True, exist_ok=True)
-        for fp in src_sub.iterdir():
+        for fp in sorted(src_sub.iterdir()):
             if not fp.is_file() or fp.name.startswith("._"):
                 continue
             if fp.name.endswith((".db", ".db-wal", ".db-shm")):
@@ -111,7 +117,59 @@ def snapshot_db_dir(dec_dir: Path) -> tuple[Path, tempfile.TemporaryDirectory[st
                     fp.name.startswith("message_") or fp.name.startswith("biz_message_") or fp.name.startswith("media_")
                 ):
                     continue
-                shutil.copy2(fp, dst_sub / fp.name)
+                sz = fp.stat().st_size
+                plan.append((fp, dst_sub / fp.name, sz))
+                total_bytes += sz
+
+    files_total = len(plan)
+    bytes_done = 0
+    chunk_size = 2 * 1024 * 1024
+    try:
+        for idx, (src_fp, dst_fp, sz) in enumerate(plan, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("cancelled")
+            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+            rel_name = f"{src_fp.parent.name}/{src_fp.name}"
+            if progress_cb:
+                progress_cb({
+                    "file": rel_name,
+                    "files_done": idx - 1,
+                    "files_total": files_total,
+                    "bytes_done": bytes_done,
+                    "bytes_total": total_bytes,
+                })
+            with open(src_fp, "rb") as rf, open(dst_fp, "wb") as wf:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    buf = rf.read(chunk_size)
+                    if not buf:
+                        break
+                    wf.write(buf)
+                    bytes_done += len(buf)
+                    if progress_cb:
+                        progress_cb({
+                            "file": rel_name,
+                            "files_done": idx - 1,
+                            "files_total": files_total,
+                            "bytes_done": bytes_done,
+                            "bytes_total": total_bytes,
+                        })
+            try:
+                shutil.copystat(src_fp, dst_fp)
+            except OSError:
+                pass
+            if progress_cb:
+                progress_cb({
+                    "file": rel_name,
+                    "files_done": idx,
+                    "files_total": files_total,
+                    "bytes_done": bytes_done,
+                    "bytes_total": total_bytes,
+                })
+    except BaseException:
+        td.cleanup()
+        raise
     return snap, td
 
 
@@ -338,6 +396,81 @@ def load_whisper_cache(export_home: Path) -> dict[tuple[str, int, int], str]:
     return out
 
 
+def count_messages_plan(
+    dec_dir: Path,
+    my_wxid: str,
+    contacts: dict[str, dict[str, str]],
+    *,
+    allowed_sessions: set[str] | None = None,
+    cursors: dict[str, int] | None = None,
+    date_from_ts: int = 0,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: Any | None = None,
+) -> dict[str, Any]:
+    """Fast pre-scan counting matching sessions & rows per message_N.db shard for exact progress."""
+    msg_dir = dec_dir / "message"
+    if not msg_dir.is_dir():
+        return {"dbs": [], "total_messages": 0, "matched_sessions": 0}
+    dbs = sorted(
+        p for p in msg_dir.glob("message_*.db")
+        if not p.name.startswith("._") and re.match(r"^message_\d+\.db$", p.name)
+    )
+    hash_to_user = {hashlib.md5(u.encode("utf-8")).hexdigest(): u for u in contacts}
+    seen_sessions: set[str] = set()
+    db_plan: list[dict[str, Any]] = []
+    total_messages = 0
+
+    for db_idx, db_p in enumerate(dbs, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("cancelled")
+        conn = _open_ro(db_p)
+        shard_count = 0
+        shard_tables = 0
+        try:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(Name2Id)")]
+            name_col = "user_name" if "user_name" in cols else ("name" if "name" in cols else "")
+            if name_col:
+                for (u,) in conn.execute(f"SELECT {name_col} FROM Name2Id"):
+                    if u:
+                        us = str(u)
+                        hash_to_user.setdefault(hashlib.md5(us.encode("utf-8")).hexdigest(), us)
+                tabs = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'")]
+                for tbl in tabs:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    u = hash_to_user.get(tbl[4:])
+                    if not u or u == my_wxid:
+                        continue
+                    if allowed_sessions is not None and u not in allowed_sessions:
+                        continue
+                    min_ts = max(date_from_ts, int((cursors or {}).get(u, 0)))
+                    try:
+                        if min_ts > 0:
+                            cnt = int(conn.execute(f"SELECT COUNT(*) FROM [{tbl}] WHERE create_time >= ?", (min_ts,)).fetchone()[0])
+                        else:
+                            cnt = int(conn.execute(f"SELECT COUNT(*) FROM [{tbl}]").fetchone()[0])
+                    except sqlite3.Error:
+                        continue
+                    if cnt > 0:
+                        shard_count += cnt
+                        shard_tables += 1
+                        seen_sessions.add(u)
+        finally:
+            conn.close()
+        total_messages += shard_count
+        db_plan.append({"db_name": db_p.name, "count": shard_count, "tables": shard_tables})
+        if progress_cb:
+            progress_cb({
+                "db_name": db_p.name,
+                "dbs_done": db_idx,
+                "dbs_total": len(dbs),
+                "shard_count": shard_count,
+                "total_messages": total_messages,
+                "matched_sessions": len(seen_sessions),
+            })
+    return {"dbs": db_plan, "total_messages": total_messages, "matched_sessions": len(seen_sessions)}
+
+
 def iter_messages(
     dec_dir: Path,
     my_wxid: str,
@@ -348,6 +481,7 @@ def iter_messages(
     date_from_ts: int = 0,
     include_vt: bool = True,
     whisper_map: dict[tuple[str, int, int], str] | None = None,
+    db_cb: Callable[[int, int, str], None] | None = None,
 ):
     """Yield (session_meta, message_dict) incrementally for all matching sessions."""
     msg_dir = dec_dir / "message"
@@ -364,7 +498,9 @@ def iter_messages(
     for u in contacts:
         hash_to_user[hashlib.md5(u.encode("utf-8")).hexdigest()] = u
 
-    for db_p in dbs:
+    for db_idx, db_p in enumerate(dbs, start=1):
+        if db_cb:
+            db_cb(db_idx, len(dbs), db_p.name)
         conn = _open_ro(db_p)
         try:
             cols = [r[1] for r in conn.execute("PRAGMA table_info(Name2Id)")]
@@ -443,7 +579,57 @@ def iter_messages(
             conn.close()
 
 
-def run_decrypt_pipeline(cfg: dict[str, Any], *, allow_key_capture: bool = False) -> dict[str, Any]:
+def _run_streaming(
+    cmd: list[str] | str,
+    *,
+    shell: bool = False,
+    env: dict[str, str] | None = None,
+    log_cb: Callable[[str], None] | None = None,
+    cancel_event: Any | None = None,
+    tail_limit: int = 2500,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd,
+        shell=shell,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        errors="replace",
+    )
+    lines: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for raw_ln in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise InterruptedError("cancelled")
+            ln = raw_ln.rstrip("\r\n")
+            if ln:
+                lines.append(ln)
+                if log_cb:
+                    log_cb(ln)
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+    joined = "\n".join(lines)
+    return rc, joined[-tail_limit:]
+
+
+def run_decrypt_pipeline(
+    cfg: dict[str, Any],
+    *,
+    allow_key_capture: bool = False,
+    log_cb: Callable[[str], None] | None = None,
+    phase_cb: Callable[[str, str], None] | None = None,
+    cancel_event: Any | None = None,
+) -> dict[str, Any]:
     """Optional explicit decryption trigger referencing the wechat-chat-export skill.
 
     Never called silently by background checks.
@@ -451,14 +637,18 @@ def run_decrypt_pipeline(cfg: dict[str, Any], *, allow_key_capture: bool = False
     local = cfg.get("local") or {}
     custom_cmd = str(local.get("custom_decrypt_cmd") or "").strip()
     if custom_cmd:
-        # User supplied an external decryptor (e.g. chatlog / PyWxDump / SIWX)
-        proc = subprocess.run(custom_cmd, shell=True, capture_output=True, text=True, timeout=600)
+        if phase_cb:
+            phase_cb("decrypt", "正在执行自定义解密命令…")
+        try:
+            rc, out = _run_streaming(custom_cmd, shell=True, log_cb=log_cb, cancel_event=cancel_event, tail_limit=2500)
+        except InterruptedError:
+            return {"ok": False, "cancelled": True, "method": "custom_cmd"}
         return {
-            "ok": proc.returncode == 0,
+            "ok": rc == 0,
             "method": "custom_cmd",
-            "returncode": proc.returncode,
-            "stdout": proc.stdout[-2000:],
-            "stderr": proc.stderr[-2000:],
+            "returncode": rc,
+            "stdout": out,
+            "stderr": "",
         }
 
     exp_home = Path(str(local.get("export_home") or "")).expanduser()
@@ -474,29 +664,46 @@ def run_decrypt_pipeline(cfg: dict[str, Any], *, allow_key_capture: bool = False
 
     env = os.environ.copy()
     env["WECHAT_EXPORT_HOME"] = str(exp_home)
+    env["PYTHONUNBUFFERED"] = "1"
     data_root = str(local.get("wechat_data_root") or "").strip()
     account = str(local.get("account_name") or "").strip()
 
     if allow_key_capture:
+        if phase_cb:
+            phase_cb("key_capture", "正在提取微信数据库密钥（请留意系统或微信登录提示）…")
         ck_dir = exp_home / "chatlog-keeper"
         if sys.platform == "darwin":
             mac_ext = exp_home / "extract_key_macos27.py"
             if not mac_ext.is_file():
                 mac_ext = skill_dir / "scripts" / "extract_key_macos27.py"
             if mac_ext.is_file() and account:
-                proc_k = subprocess.run([py_exe, str(mac_ext), "--account", account, "--timeout", "60"], env=env, capture_output=True, text=True, timeout=180)
-                if proc_k.returncode != 0:
-                    return {"ok": False, "method": "macos_capture", "stdout": proc_k.stdout[-1500:], "stderr": proc_k.stderr[-1500:]}
+                try:
+                    rc_k, out_k = _run_streaming(
+                        [py_exe, str(mac_ext), "--account", account, "--timeout", "60"],
+                        env=env,
+                        log_cb=log_cb,
+                        cancel_event=cancel_event,
+                        tail_limit=1500,
+                    )
+                except InterruptedError:
+                    return {"ok": False, "cancelled": True, "method": "macos_capture"}
+                if rc_k != 0:
+                    return {"ok": False, "method": "macos_capture", "stdout": out_k, "stderr": ""}
         elif ck_dir.is_dir():
             env_k = env.copy()
             env_k["PYTHONPATH"] = str(ck_dir)
             cmd = [py_exe, "-m", "chatlog_keeper.cli", "extract-key", "--source", "wechat", "--method", "auto" if os.name == "nt" else "active"]
             if data_root:
                 cmd.extend(["--data-root", data_root])
-            proc_k = subprocess.run(cmd, env=env_k, capture_output=True, text=True, timeout=180)
-            if proc_k.returncode != 0:
-                return {"ok": False, "method": "chatlog_keeper", "stdout": proc_k.stdout[-1500:], "stderr": proc_k.stderr[-1500:]}
+            try:
+                rc_k, out_k = _run_streaming(cmd, env=env_k, log_cb=log_cb, cancel_event=cancel_event, tail_limit=1500)
+            except InterruptedError:
+                return {"ok": False, "cancelled": True, "method": "chatlog_keeper"}
+            if rc_k != 0:
+                return {"ok": False, "method": "chatlog_keeper", "stdout": out_k, "stderr": ""}
 
+    if phase_cb:
+        phase_cb("decrypt", "正在解密本地数据库并校验表结构…")
     args = [py_exe, str(bridge), "--list-only"]
     if data_root:
         args.extend(["--data-root", data_root])
@@ -508,11 +715,14 @@ def run_decrypt_pipeline(cfg: dict[str, Any], *, allow_key_capture: bool = False
         args.extend(["--key-hex", key_hex])
     elif key_file:
         args.extend(["--key-file", key_file])
-    proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=600)
+    try:
+        rc, out = _run_streaming(args, env=env, log_cb=log_cb, cancel_event=cancel_event, tail_limit=2500)
+    except InterruptedError:
+        return {"ok": False, "cancelled": True, "method": "bridge_export"}
     return {
-        "ok": proc.returncode == 0,
+        "ok": rc == 0,
         "method": "bridge_export",
-        "returncode": proc.returncode,
-        "stdout": proc.stdout[-2500:],
-        "stderr": proc.stderr[-2000:],
+        "returncode": rc,
+        "stdout": out,
+        "stderr": "",
     }

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "assistant"))
 sys.path.insert(0, str(ROOT / "server"))
 
 import config  # noqa: E402
+import jobs  # noqa: E402
 import server  # noqa: E402
 import sync_engine  # noqa: E402
 import wechat_local  # noqa: E402
@@ -152,6 +153,59 @@ class TestAssistantEndToEnd(unittest.TestCase):
         self.assertEqual(sc["count"], 1)
         self.assertEqual(sc["items"][0]["voice_transcript"], "我们去广州喝早茶吧")
         self.assertEqual(sc["items"][0]["voice_source"], "wechat_packed")
+
+    def test_job_manager_progress_and_cancel(self) -> None:
+        mgr = jobs.JobManager()
+        steps = sync_engine.sync_steps_definition(dry_run=True, use_snapshot=True, media_enabled=False)
+        ok, started = mgr.start(
+            kind="preview",
+            title="Test Preview",
+            steps=steps,
+            worker=lambda h: sync_engine.run_sync(self.cfg, dry_run=True, job=h),
+        )
+        self.assertTrue(ok)
+        self.assertTrue(started["job_id"])
+        snap = None
+        for _ in range(100):
+            snap = mgr.snapshot(since_seq=0)
+            if snap and snap["status"] != "running":
+                break
+            import time
+            time.sleep(0.05)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap["status"], "done")
+        self.assertEqual(snap["overall_pct"], 100.0)
+        self.assertEqual(snap["metrics"]["messages_scanned"], 2)
+        self.assertEqual(snap["metrics"]["messages_total"], 2)
+        self.assertGreater(len(snap["logs"]), 2)
+        step_map = {s["key"]: s["status"] for s in snap["steps"]}
+        self.assertEqual(step_map["snapshot"], "done")
+        self.assertEqual(step_map["index"], "done")
+        self.assertEqual(step_map["process"], "done")
+        self.assertEqual(step_map["media"], "skipped")
+
+        # Verify cancel on a slow task
+        def _slow(h: jobs.JobHandle) -> dict:
+            for _ in range(100):
+                h.check_cancelled()
+                import time
+                time.sleep(0.02)
+            return {"ok": True}
+
+        ok2, s2 = mgr.start(kind="sync", title="Slow", steps=[{"key": "a", "label": "A"}], worker=_slow)
+        self.assertTrue(ok2)
+        c_res = mgr.cancel(s2["job_id"])
+        self.assertTrue(c_res["ok"])
+        snap2 = None
+        for _ in range(50):
+            snap2 = mgr.snapshot(since_seq=0)
+            if snap2 and snap2["status"] != "running":
+                break
+            import time
+            time.sleep(0.03)
+        assert snap2 is not None
+        self.assertEqual(snap2["status"], "cancelled")
 
 
 if __name__ == "__main__":

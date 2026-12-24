@@ -12,6 +12,6 @@ foreach ($cand in @("D:\WeChatExport\.venv\Scripts\python.exe", "E:\WeChatExport
 if (-not $Py) { $Py = (Get-Command python -ErrorAction SilentlyContinue).Source }
 if (-not $Py) { $Py = (Get-Command py -ErrorAction SilentlyContinue).Source }
 if (-not $Py) { throw "Python 3.10+ not found on PATH." }
-$ArgsList = @("assistant\cli.py", "ui", "--port", "$Port")
+$ArgsList = @("assistant\cli.py", "ui", "--mode", "auto", "--port", "$Port")
 if ($NoOpen) { $ArgsList += "--no-open" }
 & $Py @ArgsList

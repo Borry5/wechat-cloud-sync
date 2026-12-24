@@ -10,7 +10,10 @@ Independent, privacy-first WeChat 4.x cloud sync & read-only MCP service plus a 
   - `POST /ingest/media` — Optional media upload (disabled by default, guarded by file size, quota, and free-disk threshold).
   - `GET/POST /control/*` — Remote control API for the local assistant (`admin` scope): server stats, delete session/date-range/media/all, retroactive redaction policy toggle & re-run, MCP read key management (SHA-256 hash-only).
   - `GET /health` — Unauthenticated liveness probe (counts/version omitted).
-- `assistant/`: Cross-platform local sync assistant (modern local Web UI on `127.0.0.1:8799` + full CLI):
+- `assistant/`: Cross-platform local sync assistant (standalone native desktop window + real-time progress console on `127.0.0.1:8799` + full CLI):
+  - **macOS native window**: Compiled Swift AppKit + `WKWebView` app (`WeChatCloudSync.app`) with dark titlebar, native menus/dialogs, zero browser tabs or address bar.
+  - **Windows / Linux standalone window**: Automatically uses `pywebview` if installed, else Edge/Chrome/Chromium `--app=` frameless standalone window.
+  - **Real-time progress**: Background job engine with 6-step visual stepper, dual progress bars, throughput (`msg/s`), ETA, redaction chips, top-session chart, sample before/after preview, live logs, and graceful cancel (`⏹ 安全停止`).
   - Anti-ban offline-first reader (never injects/hooks/patches live WeChat or calls Tencent APIs).
   - Optional key extraction integration referencing the `wechat-chat-export` skill (`chatlog-keeper` + `SIWX` + macOS unsandboxed copy).
   - Voice built-in transcript (`packed_info_data` protobuf `5 -> 2`) + optional offline Whisper STT.
@@ -40,7 +43,7 @@ gh api repos/Borry5/wechat-cloud-sync/contents/install.ps1 -H "Accept: applicati
 ## Build macOS DMG
 
 ```bash
-bash packaging/build_macos_dmg.sh --version 1.0.0 --out-dir ~/Desktop
+bash packaging/build_macos_dmg.sh --version 1.1.0 --out-dir ~/Desktop
 ```
 
 ## Quick Start
