@@ -216,6 +216,62 @@ class TestServerEndToEnd(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(d1["deleted_messages"], 2)
 
+    def test_archive_ingest_and_path_traversal_guard(self) -> None:
+        import io
+        import tarfile
+
+        def _make_tar(entries: list[tuple[str, bytes]]) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for name, data in entries:
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+            return buf.getvalue()
+
+        jsonl = "\n".join([
+            json.dumps({"type": "session", "session_id": "wxid_arch", "display_name": "ArchiveTest", "kind": "私聊"}),
+            json.dumps({"type": "msg", "item": {
+                "session_id": "wxid_arch", "msg_uid": "srv:501", "create_time": 1735690000,
+                "is_send": 1, "local_type": 1, "content": "我的手机 13800138000", "tokens": "手机",
+            }}),
+            json.dumps({"type": "msg", "item": {
+                "session_id": "wxid_arch", "msg_uid": "srv:502", "create_time": 1735690060,
+                "is_send": 0, "local_type": 34, "content": "[语音]", "voice_transcript": "打包测试成功", "tokens": "打包 测试",
+            }}),
+        ]).encode("utf-8")
+        manifest = json.dumps({"version": 1, "chunk_index": 1, "messages": 2}).encode("utf-8")
+        good_tar = _make_tar([("manifest.json", manifest), ("messages.jsonl", jsonl)])
+
+        req = urllib.request.Request(
+            self.base + "/ingest/archive",
+            data=good_tar,
+            headers={"Authorization": f"Bearer {self.admin_key}", "Content-Type": "application/gzip", "X-Source-Host": "test-mac"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(res["inserted"], 2)
+        self.assertGreater(res["unpacked_bytes"], 0)
+
+        # Re-upload -> idempotently skipped
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            res2 = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(res2["inserted"], 0)
+        self.assertEqual(res2["skipped"], 2)
+
+        # Reject path traversal entry
+        bad_tar = _make_tar([("../evil.txt", b"boom"), ("messages.jsonl", jsonl)])
+        bad_req = urllib.request.Request(
+            self.base + "/ingest/archive",
+            data=bad_tar,
+            headers={"Authorization": f"Bearer {self.admin_key}", "Content-Type": "application/gzip"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(bad_req, timeout=10)
+        self.assertEqual(ctx.exception.code, 400)
+
 
 class TestOAuthAndAdminPanel(unittest.TestCase):
     def setUp(self) -> None:

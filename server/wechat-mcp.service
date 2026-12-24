@@ -15,7 +15,7 @@ Environment=WX_MCP_STATE_DIR=/var/lib/wechat-mcp
 ExecStart=/usr/bin/python3 /opt/wechat-mcp/server.py
 Restart=on-failure
 RestartSec=3
-MemoryMax=256M
+MemoryMax=384M
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

@@ -337,9 +337,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn" id="btn-dry" onclick="runSync(true, false)">🔍 预览脱敏 (Dry-Run)</button>
         <button class="btn pri" id="btn-sync" onclick="runSync(false, false)">🚀 立即增量同步</button>
         <button class="btn" id="btn-full" onclick="runSync(false, true)">♻️ 全量重扫校验</button>
+        <select id="quick-sync-mode" title="传输策略" onchange="syncQuickMode()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
+          <option value="auto">🧠 自动决策（推荐）</option>
+          <option value="archive">📦 强制压缩打包上传</option>
+          <option value="stream">🔄 强制流式直传</option>
+        </select>
         <button class="btn danger hide" id="btn-cancel" onclick="cancelJob()">⏹ 安全停止</button>
         <button class="btn" id="btn-refresh" onclick="refreshStatus()">↻ 刷新状态</button>
       </div>
+      <div id="decision-badge" class="note hide" style="margin:-6px 0 10px;padding:6px 10px;border-radius:8px;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.28);color:#bae6fd;font-variant-numeric:tabular-nums"></div>
 
       <!-- 6-step visual stepper -->
       <div class="stepper" id="stepper">
@@ -685,6 +691,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input type="number" id="a-throttle" min="0" max="5000" />
           <label>超时时间 (秒)</label>
           <input type="number" id="a-timeout" min="5" max="180" />
+          <label>传输模式（自动决策按待同步条数切换压缩打包 / 流式）</label>
+          <select id="a-mode" onchange="document.getElementById('quick-sync-mode').value=this.value">
+            <option value="auto">auto（自动决策：大数据量自动分卷压缩打包）</option>
+            <option value="archive">archive（强制分卷压缩打包 → 服务端解压入库）</option>
+            <option value="stream">stream（强制逐批流式直传）</option>
+          </select>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div><label>自动打包阈值 (条)</label><input type="number" id="a-arch-th" min="100" max="100000" /></div>
+            <div><label>每包消息上限 (条)</label><input type="number" id="a-arch-chunk" min="1000" max="40000" /></div>
+          </div>
           <label class="chk"><input type="checkbox" id="a-snap"> 读取前复制只读快照（推荐，防锁定冲突）</label>
         </div>
       </div>
@@ -807,6 +823,11 @@ function fillForm(cfg) {
   document.getElementById("a-batch").value = sv.batch_size || 300;
   document.getElementById("a-throttle").value = sv.throttle_ms || 50;
   document.getElementById("a-timeout").value = sv.timeout_sec || 30;
+  const sm = sv.sync_mode || "auto";
+  document.getElementById("a-mode").value = sm;
+  document.getElementById("quick-sync-mode").value = sm;
+  document.getElementById("a-arch-th").value = sv.archive_threshold || 2000;
+  document.getElementById("a-arch-chunk").value = sv.archive_chunk_messages || 25000;
   document.getElementById("a-snap").checked = !!l.snapshot_before_read;
 }
 
@@ -823,6 +844,9 @@ function collectCfg() {
       batch_size: Number(document.getElementById("a-batch").value) || 300,
       throttle_ms: Number(document.getElementById("a-throttle").value) || 0,
       timeout_sec: Number(document.getElementById("a-timeout").value) || 30,
+      sync_mode: document.getElementById("a-mode").value || "auto",
+      archive_threshold: Number(document.getElementById("a-arch-th").value) || 2000,
+      archive_chunk_messages: Number(document.getElementById("a-arch-chunk").value) || 25000,
     },
     local: {
       wechat_data_root: document.getElementById("l-root").value.trim(),
@@ -979,7 +1003,7 @@ function renderJob(job) {
   const stepper = document.getElementById("stepper");
   const steps = job.steps || [];
   if (steps.length > 0) {
-    stepper.style.gridTemplateColumns = `repeat(${Math.min(6, Math.max(2, steps.length))}, 1fr)`;
+    stepper.style.gridTemplateColumns = `repeat(${Math.min(7, Math.max(2, steps.length))}, 1fr)`;
     stepper.innerHTML = steps.map((s, idx) => {
       let ico = String(idx + 1);
       if (s.status === "done") ico = "✓";
@@ -1026,6 +1050,21 @@ function renderJob(job) {
   document.getElementById("m-eta").textContent = running ? (m.eta_sec != null ? fmtSec(m.eta_sec) : "计算中…") : (job.status === "done" ? "已完成" : "-");
   document.getElementById("m-vt-red").textContent = `${Number(m.voice_transcripts || 0).toLocaleString()} / ${Number(m.redaction_hits_total || 0).toLocaleString()}`;
   document.getElementById("m-batch").textContent = `${Number(m.batches_sent || 0).toLocaleString()} / ${Number(m.batches_failed || 0).toLocaleString()}`;
+
+  const decBadge = document.getElementById("decision-badge");
+  if (m.chosen_mode === "archive") {
+    const rb = Number(m.raw_bytes || 0), gb = Number(m.archive_bytes || 0);
+    const pctSave = rb > 0 ? ((1 - gb / rb) * 100).toFixed(1) : "0.0";
+    const fmtB = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : (n / 1024).toFixed(0) + " KB";
+    const ratioTxt = rb > 0 ? ` · 压缩 ${fmtB(rb)} → ${fmtB(gb)}（省 ${pctSave}%）` : "";
+    decBadge.classList.remove("hide");
+    decBadge.textContent = `📦 分卷压缩打包模式：已完成 ${m.chunks_done || 0}/${m.chunks_total || 0} 包${ratioTxt}`;
+  } else if (m.chosen_mode === "stream") {
+    decBadge.classList.remove("hide");
+    decBadge.textContent = `🔄 轻量流式直传模式：数据量低于打包阈值，直接逐批推送`;
+  } else {
+    decBadge.classList.add("hide");
+  }
 
   renderRedactionChips(m.redaction_hits || {});
 
@@ -1124,6 +1163,10 @@ async function refreshStatus() {
     document.getElementById("k-srv-sub").textContent = r.server_error ? r.server_error.slice(0, 28) : "请配置地址与 Key";
     document.getElementById("srv-json").textContent = r.server_error || "尚未配置 Admin Key 或服务器不可达";
   }
+}
+
+function syncQuickMode() {
+  document.getElementById("a-mode").value = document.getElementById("quick-sync-mode").value;
 }
 
 async function runSync(dry, full) {

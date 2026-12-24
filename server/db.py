@@ -25,6 +25,8 @@ MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024     # Refuse media uploads below 5 
 
 SAFE_MEDIA_KINDS = frozenset({"image", "file", "archive", "video", "audio"})
 MAX_BATCH_ITEMS = 500
+MAX_ARCHIVE_RAW_BYTES = 64 * 1024 * 1024  # Anti-zip-bomb unpacked cap per chunk
+MAX_ARCHIVE_LINES = 50000
 MAX_CONTENT_CHARS = 20000
 MAX_TOKENS_CHARS = 30000
 
@@ -424,6 +426,240 @@ def upsert_batch(
         "redacted_hits": total_redacted_hits,
         "server_redaction_level": server_policy["level"],
         "sessions_touched": len(touched_sessions),
+    }
+
+
+def upsert_archive(
+    conn: sqlite3.Connection,
+    archive_bytes: bytes,
+    *,
+    enforce_server_redaction: bool = True,
+    source_host: str = "",
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Safely unpack a .tar.gz chunk bundle in memory and import all rows in one SQLite transaction.
+
+    Security guarantees:
+    - Never extracts files to disk (zero path-traversal or symlink attack surface).
+    - Strictly allows only regular files named `manifest.json` and `messages.jsonl`.
+    - Caps uncompressed bytes (MAX_ARCHIVE_RAW_BYTES) and line count (MAX_ARCHIVE_LINES) against zip bombs.
+    """
+    import io
+    import tarfile
+
+    t_unpack0 = time.monotonic()
+    moment = int(time.time()) if now is None else now
+    server_policy = get_redaction_policy(conn)
+    touched_sessions: set[str] = set()
+    inserted = 0
+    updated = 0
+    skipped = 0
+    total_redacted_hits = 0
+    unpacked_bytes = 0
+    line_count = 0
+    manifest: dict[str, Any] = {}
+    t_db0 = 0.0
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            msg_member = None
+            for m in members:
+                if not m.isfile():
+                    raise StoreError("bad_archive", "archive must contain only regular files", 400)
+                clean_name = m.name.lstrip("./")
+                if "/" in clean_name or "\\" in clean_name or clean_name not in ("manifest.json", "messages.jsonl"):
+                    raise StoreError("bad_archive", f"unexpected archive entry: {m.name}", 400)
+                if m.size > MAX_ARCHIVE_RAW_BYTES:
+                    raise StoreError("archive_too_large", "uncompressed entry exceeds cap", 413)
+                if clean_name == "manifest.json":
+                    fobj = tf.extractfile(m)
+                    if fobj is not None:
+                        raw_m = fobj.read(min(m.size + 1, 256 * 1024))
+                        unpacked_bytes += len(raw_m)
+                        manifest = json.loads(raw_m.decode("utf-8"))
+                elif clean_name == "messages.jsonl":
+                    msg_member = m
+            if msg_member is None:
+                raise StoreError("bad_archive", "missing messages.jsonl in archive", 400)
+
+            fobj = tf.extractfile(msg_member)
+            if fobj is None:
+                raise StoreError("bad_archive", "unable to read messages.jsonl", 400)
+
+            unpack_ms = int((time.monotonic() - t_unpack0) * 1000)
+            t_db0 = time.monotonic()
+
+            while True:
+                raw_line = fobj.readline(256 * 1024)
+                if not raw_line:
+                    break
+                unpacked_bytes += len(raw_line)
+                if unpacked_bytes > MAX_ARCHIVE_RAW_BYTES:
+                    conn.rollback()
+                    raise StoreError("archive_too_large", "uncompressed stream exceeded limit", 413)
+                line_s = raw_line.decode("utf-8", "ignore").strip()
+                if not line_s:
+                    continue
+                line_count += 1
+                if line_count > MAX_ARCHIVE_LINES:
+                    conn.rollback()
+                    raise StoreError("archive_too_large", "archive line count exceeded limit", 413)
+                try:
+                    rec = json.loads(line_s)
+                except json.JSONDecodeError:
+                    skipped += 1
+                    continue
+                if not isinstance(rec, dict):
+                    skipped += 1
+                    continue
+
+                rtype = rec.get("type")
+                if rtype == "session":
+                    sid = str(rec.get("session_id") or "").strip()[:128]
+                    if not sid:
+                        continue
+                    disp = str(rec.get("display_name") or sid).strip()[:128]
+                    kind = str(rec.get("kind") or "私聊").strip()[:24]
+                    remark = str(rec.get("remark") or "").strip()[:128]
+                    nick = str(rec.get("nick") or "").strip()[:128]
+                    is_pseudo = 1 if rec.get("is_pseudonym") else 0
+                    conn.execute(
+                        """
+                        INSERT INTO sessions(session_id, display_name, kind, remark, nick, is_pseudonym, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(session_id) DO UPDATE SET
+                          display_name = excluded.display_name,
+                          kind = excluded.kind,
+                          remark = excluded.remark,
+                          nick = excluded.nick,
+                          is_pseudonym = excluded.is_pseudonym,
+                          updated_at = excluded.updated_at
+                        """,
+                        (sid, disp, kind, remark, nick, is_pseudo, moment),
+                    )
+                    touched_sessions.add(sid)
+                    continue
+
+                # Message line (default when type is 'msg' or omitted)
+                item = rec.get("item") if rtype == "msg" and isinstance(rec.get("item"), dict) else rec
+                sid = str(item.get("session_id") or "").strip()[:128]
+                if not sid:
+                    skipped += 1
+                    continue
+                ct = int(item.get("create_time") or 0)
+                local_id = int(item.get("local_id") or 0)
+                server_id = int(item.get("server_id") or 0)
+                is_send = 1 if item.get("is_send") else 0
+                msg_uid = str(item.get("msg_uid") or "").strip()[:96]
+                if not msg_uid:
+                    msg_uid = f"srv:{server_id}" if server_id else f"loc:{local_id}:{ct}:{is_send}"
+                local_type = int(item.get("local_type") or 1)
+                type_name = str(item.get("type_name") or "文本消息").strip()[:32]
+                sender_id = str(item.get("sender_id") or "").strip()[:128]
+                sender_name = str(item.get("sender_name") or "").strip()[:128]
+                content = str(item.get("content") or "")[:MAX_CONTENT_CHARS]
+                voice_transcript = str(item.get("voice_transcript") or "")[:MAX_CONTENT_CHARS]
+                voice_source = str(item.get("voice_source") or "").strip()[:32]
+                dur_raw = item.get("voice_duration_sec")
+                voice_dur = float(dur_raw) if isinstance(dur_raw, (int, float)) and dur_raw >= 0 else None
+                tokens = str(item.get("tokens") or "")[:MAX_TOKENS_CHARS]
+                client_red_level = str(item.get("redaction_level") or "none").strip()[:32]
+                red_hits = int(item.get("redacted_hits") or 0)
+                has_media = 1 if item.get("has_media") else 0
+                media_id = str(item.get("media_id") or "").strip()[:64] or None
+
+                if enforce_server_redaction and server_policy.get("enabled"):
+                    content, h1 = redaction.redact_text(content, server_policy)
+                    voice_transcript, h2 = redaction.redact_text(voice_transcript, server_policy)
+                    tokens, h3 = redaction.redact_text(tokens, server_policy)
+                    extra_hits = sum(h1.values()) + sum(h2.values()) + sum(h3.values())
+                    if extra_hits > 0:
+                        red_hits += extra_hits
+                        client_red_level = str(server_policy["level"])
+
+                total_redacted_hits += red_hits
+                day, ym, hour = _time_fields(ct)
+                chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id)
+
+                if sid not in touched_sessions:
+                    conn.execute("INSERT OR IGNORE INTO sessions(session_id, display_name, updated_at) VALUES (?, ?, ?)", (sid, sid, moment))
+                    touched_sessions.add(sid)
+
+                existing = conn.execute("SELECT id, content_hash FROM messages WHERE session_id = ? AND msg_uid = ?", (sid, msg_uid)).fetchone()
+                if existing is None:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO messages(
+                          session_id, msg_uid, local_id, server_id, create_time, day, ym, hour,
+                          sender_id, sender_name, is_send, local_type, type_name,
+                          content, voice_transcript, voice_source, voice_duration_sec,
+                          tokens, redaction_level, redacted_hits, has_media, media_id,
+                          content_hash, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid, msg_uid, local_id, server_id, ct, day, ym, hour,
+                            sender_id, sender_name, is_send, local_type, type_name,
+                            content, voice_transcript, voice_source, voice_dur,
+                            tokens, client_red_level, red_hits, has_media, media_id,
+                            chash, moment,
+                        ),
+                    )
+                    _sync_fts_row(conn, int(cur.lastrowid), tokens, content, voice_transcript)
+                    inserted += 1
+                elif existing["content_hash"] != chash:
+                    row_id = int(existing["id"])
+                    conn.execute(
+                        """
+                        UPDATE messages SET
+                          content = ?, voice_transcript = ?, voice_source = ?, voice_duration_sec = ?,
+                          tokens = ?, redaction_level = ?, redacted_hits = ?,
+                          has_media = ?, media_id = ?, content_hash = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            content, voice_transcript, voice_source, voice_dur,
+                            tokens, client_red_level, red_hits,
+                            has_media, media_id, chash, moment, row_id,
+                        ),
+                    )
+                    _sync_fts_row(conn, row_id, tokens, content, voice_transcript)
+                    updated += 1
+                else:
+                    skipped += 1
+    except StoreError:
+        raise
+    except (tarfile.TarError, EOFError, OSError, json.JSONDecodeError) as exc:
+        conn.rollback()
+        raise StoreError("bad_archive", f"invalid tar.gz archive: {exc}", 400) from exc
+
+    recompute_session_stats(conn, touched_sessions)
+    _set_meta(conn, "last_sync_at", str(moment))
+    if inserted or updated:
+        host_tag = (f"{source_host[:52]} [archive]" if source_host else "[archive]")
+        conn.execute(
+            """
+            INSERT INTO sync_runs(source_host, inserted, updated, skipped, redacted_hits, redaction_level, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (host_tag, inserted, updated, skipped, total_redacted_hits, str(server_policy["level"]), moment),
+        )
+    conn.commit()
+    db_ms = int((time.monotonic() - t_db0) * 1000) if t_db0 else 0
+    return {
+        "ok": True,
+        "inserted": inserted,
+        "updated": updated,
+        "skipped": skipped,
+        "redacted_hits": total_redacted_hits,
+        "server_redaction_level": server_policy["level"],
+        "sessions_touched": len(touched_sessions),
+        "archive_bytes": len(archive_bytes),
+        "unpacked_bytes": unpacked_bytes,
+        "unpack_ms": unpack_ms,
+        "db_ms": db_ms,
+        "chunk_index": manifest.get("chunk_index"),
     }
 
 

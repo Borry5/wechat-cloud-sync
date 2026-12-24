@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import mimetypes
 import platform
 import re
+import tarfile
+import tempfile
 import time
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -156,14 +160,60 @@ def _fmt_bytes(num: int) -> str:
 
 
 def sync_steps_definition(*, dry_run: bool, use_snapshot: bool, media_enabled: bool) -> list[dict[str, str]]:
+    if dry_run:
+        return [
+            {"key": "prepare", "label": "准备校验"},
+            {"key": "snapshot", "label": "只读快照" if use_snapshot else "直接只读"},
+            {"key": "index", "label": "统计会话"},
+            {"key": "process", "label": "预演脱敏"},
+            {"key": "media", "label": "媒体(跳过)"},
+            {"key": "save", "label": "保存汇总"},
+        ]
     return [
         {"key": "prepare", "label": "准备校验"},
         {"key": "snapshot", "label": "只读快照" if use_snapshot else "直接只读"},
-        {"key": "index", "label": "统计会话"},
-        {"key": "process", "label": "预演脱敏" if dry_run else "扫描脱敏与上传"},
-        {"key": "media", "label": "媒体对象" if (media_enabled and not dry_run) else "媒体(跳过)"},
-        {"key": "save", "label": "保存汇总"},
+        {"key": "index", "label": "统计与决策"},
+        {"key": "process", "label": "脱敏打包/扫描"},
+        {"key": "upload", "label": "上传解压入库"},
+        {"key": "media", "label": "媒体对象" if media_enabled else "媒体(跳过)"},
+        {"key": "save", "label": "清理与汇总"},
     ]
+
+
+def _write_archive_chunk(
+    arch_dir: Path,
+    chunk_index: int,
+    sessions_seen: dict[str, dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> tuple[Path, int, int]:
+    """Pack one chunk of sessions + redacted message rows into chunk_XXXX.tar.gz."""
+    arch_path = arch_dir / f"chunk_{chunk_index:04d}.tar.gz"
+    lines: list[bytes] = []
+    for sm in sessions_seen.values():
+        obj = {"type": "session", **sm}
+        lines.append((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+    for it in rows:
+        obj = {"type": "msg", "item": it}
+        lines.append((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+    jsonl_bytes = b"".join(lines)
+    manifest_bytes = json.dumps(
+        {
+            "version": 1,
+            "chunk_index": chunk_index,
+            "sessions": len(sessions_seen),
+            "messages": len(rows),
+            "raw_bytes": len(jsonl_bytes),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    with tarfile.open(arch_path, mode="w:gz", compresslevel=6) as tf:
+        ti_m = tarfile.TarInfo("manifest.json")
+        ti_m.size = len(manifest_bytes)
+        tf.addfile(ti_m, io.BytesIO(manifest_bytes))
+        ti_d = tarfile.TarInfo("messages.jsonl")
+        ti_d.size = len(jsonl_bytes)
+        tf.addfile(ti_d, io.BytesIO(jsonl_bytes))
+    return arch_path, len(jsonl_bytes), arch_path.stat().st_size
 
 
 def run_sync(
@@ -215,6 +265,11 @@ def run_sync(
     batch_size = max(50, min(int(srv_cfg.get("batch_size") or 300), 500))
     throttle_sec = max(0.0, int(srv_cfg.get("throttle_ms") or 0) / 1000.0)
     enforce_srv = bool(srv_cfg.get("enforce_server_redaction", True))
+    configured_mode = str(srv_cfg.get("sync_mode") or "auto").strip().lower()
+    if configured_mode not in ("auto", "archive", "stream"):
+        configured_mode = "auto"
+    archive_threshold = max(100, int(srv_cfg.get("archive_threshold") or 2000))
+    archive_chunk_cap = max(1000, min(int(srv_cfg.get("archive_chunk_messages") or 25000), 40000))
     source_host = platform.node()[:64]
 
     client = None if dry_run else server_control.ServerClient(cfg)
@@ -433,148 +488,464 @@ def run_sync(
 
         total_expected = int(plan["total_messages"])
         db_total_now = len(plan["dbs"])
-        _step("index", "done", f"{plan['matched_sessions']} 会话 / {total_expected:,} 条", 100.0)
-        _log(f"统计完成：{db_total_now} 个消息分片 · {plan['matched_sessions']:,} 个有待同步消息的会话 · 共 {total_expected:,} 条消息", "ok")
+        rem_cap = min(max_messages, total_expected) if (max_messages > 0 and total_expected > 0) else total_expected
+        if dry_run:
+            chosen_mode = "preview"
+        elif configured_mode == "archive":
+            chosen_mode = "archive"
+        elif configured_mode == "stream":
+            chosen_mode = "stream"
+        else:
+            chosen_mode = "archive" if rem_cap >= archive_threshold else "stream"
 
-        _step("process", "running", "0%", 0.0)
-        scan_t0 = time.monotonic()
-        _upd(
-            phase="scanning",
-            phase_label="预演脱敏" if dry_run else "扫描脱敏与批量上传",
-            overall_pct=15.0,
-            phase_pct=0.0,
-            detail="开始逐分片读取、脱敏与分词…",
-            metrics={
-                "dbs_done": 0,
-                "dbs_total": db_total_now,
-                "sessions_matched": int(plan["matched_sessions"]),
-                "messages_total": min(max_messages, total_expected) if (max_messages > 0 and total_expected > 0) else total_expected,
-            },
+        est_chunks = max(1, (rem_cap + archive_chunk_cap - 1) // archive_chunk_cap) if chosen_mode == "archive" else 0
+        decision_msg = (
+            f"预览模式：共 {rem_cap:,} 条待预演（不上传）"
+            if dry_run
+            else (
+                f"自动决策：待同步 {rem_cap:,} 条（策略={configured_mode}，阈值={archive_threshold:,}）→ 选用【分卷压缩打包模式】，预计 {est_chunks} 个 .tar.gz 压缩包（每包 ≤ {archive_chunk_cap:,} 条）"
+                if chosen_mode == "archive"
+                else f"自动决策：待同步 {rem_cap:,} 条（策略={configured_mode}，阈值={archive_threshold:,}）→ 选用【轻量流式直传模式】，零打包开销"
+            )
         )
+        _step("index", "done", f"{plan['matched_sessions']}会话 · {'压缩打包' if chosen_mode == 'archive' else ('流式' if chosen_mode == 'stream' else '预演')}", 100.0)
+        _log(f"统计完成：{db_total_now} 个分片 · {plan['matched_sessions']:,} 个会话 · 共 {total_expected:,} 条消息", "ok")
+        _log(decision_msg, "info")
 
-        def _db_cb(idx: int, tot: int, name: str) -> None:
-            nonlocal cur_db_label, db_index_now, db_total_now
-            db_index_now = idx
-            db_total_now = tot
-            cur_db_label = f"{name} ({idx}/{tot})"
-            _log(f"正在处理消息分片 {name} ({idx}/{tot})")
-            _emit_scan_progress(force=True)
+        if chosen_mode == "archive" and client is not None:
+            # ── Two-phase bulk archive mode: pack locally -> upload chunks -> server unpacks in 1 tx/chunk ──
+            arch_ctx = tempfile.TemporaryDirectory(prefix="wx_sync_arch_")
+            arch_dir = Path(arch_ctx.name)
+            arch_chunks: list[dict[str, Any]] = []
+            chunk_rows: list[dict[str, Any]] = []
+            chunk_sessions: dict[str, dict[str, Any]] = {}
+            raw_bytes_total = 0
+            gz_bytes_total = 0
+            chunk_seq = 0
 
-        for cmeta, msg in wechat_local.iter_messages(
-            read_dir,
-            my_wxid,
-            contacts,
-            allowed_sessions=allowed,
-            cursors=cursors,
-            date_from_ts=date_floor,
-            include_vt=include_vt,
-            whisper_map=whisper_map,
-            db_cb=_db_cb if job is not None else None,
-        ):
-            if job is not None and job.is_cancelled:
-                cancelled_mid_run = True
-                break
+            def _seal_chunk() -> None:
+                nonlocal chunk_seq, raw_bytes_total, gz_bytes_total
+                if not chunk_rows:
+                    return
+                chunk_seq += 1
+                ap, r_sz, g_sz = _write_archive_chunk(arch_dir, chunk_seq, chunk_sessions, chunk_rows)
+                raw_bytes_total += r_sz
+                gz_bytes_total += g_sz
+                arch_chunks.append({"path": ap, "index": chunk_seq, "msgs": len(chunk_rows), "raw": r_sz, "gz": g_sz})
+                ratio = (1.0 - (g_sz / max(1, r_sz))) * 100.0
+                _log(f"打包完成 chunk_{chunk_seq:04d}.tar.gz：{len(chunk_rows):,} 条 · {_fmt_bytes(r_sz)} → {_fmt_bytes(g_sz)}（省 {ratio:.1f}%）", "info")
+                chunk_rows.clear()
+                chunk_sessions.clear()
 
-            raw_wxid = str(cmeta["username"])
-            kind = str(cmeta.get("kind") or "私聊")
-            if use_pseudo:
-                pub_sid = _get_pseudonym(st, raw_wxid, kind)
-                pub_disp = pub_sid
-                pub_remark = ""
-                pub_nick = ""
-                sender_name = "我" if msg["is_send"] else (pub_sid if kind != "群聊" else _get_pseudonym(st, msg["sender_id"], "私聊"))
-                sender_id = "me" if msg["is_send"] else sender_name
-            else:
-                pub_sid = raw_wxid
-                pub_disp = str(cmeta.get("display") or raw_wxid)
-                pub_remark = str(cmeta.get("remark") or "")
-                pub_nick = str(cmeta.get("nick") or "")
-                sender_name = str(msg["sender_name"])
-                sender_id = str(msg["sender_id"])
-            cur_session_label = pub_disp
+            try:
+                _step("process", "running", "压缩打包 0%", 0.0)
+                _step("upload", "pending", f"待上传约 {est_chunks} 包", 0.0)
+                scan_t0 = time.monotonic()
+                _upd(
+                    phase="packing",
+                    phase_label="脱敏并分卷压缩打包",
+                    overall_pct=15.0,
+                    phase_pct=0.0,
+                    detail=decision_msg,
+                    metrics={
+                        "chosen_mode": "archive",
+                        "dbs_done": 0,
+                        "dbs_total": db_total_now,
+                        "sessions_matched": int(plan["matched_sessions"]),
+                        "messages_total": rem_cap,
+                        "chunks_total": est_chunks,
+                        "chunks_done": 0,
+                        "raw_bytes": 0,
+                        "archive_bytes": 0,
+                    },
+                )
 
-            if pub_sid not in session_metas:
-                session_metas[pub_sid] = {
-                    "session_id": pub_sid,
-                    "display_name": pub_disp,
-                    "kind": kind,
-                    "remark": pub_remark,
-                    "nick": pub_nick,
-                    "is_pseudonym": use_pseudo,
-                }
+                def _db_cb_arch(idx: int, tot: int, name: str) -> None:
+                    nonlocal cur_db_label, db_index_now, db_total_now
+                    db_index_now = idx
+                    db_total_now = tot
+                    cur_db_label = f"{name} ({idx}/{tot})"
+                    _log(f"正在脱敏打包分片 {name} ({idx}/{tot})")
 
-            orig_content = msg["content"]
-            orig_vt = msg["voice_transcript"]
-            clean_c, h1 = redaction.redact_text(orig_content, red_pol)
-            clean_vt, h2 = redaction.redact_text(orig_vt, red_pol)
-            hits_sum = sum(h1.values()) + sum(h2.values())
-            for d in (h1, h2):
-                red_hit_totals.update(d)
+                for cmeta, msg in wechat_local.iter_messages(
+                    read_dir,
+                    my_wxid,
+                    contacts,
+                    allowed_sessions=allowed,
+                    cursors=cursors,
+                    date_from_ts=date_floor,
+                    include_vt=include_vt,
+                    whisper_map=whisper_map,
+                    db_cb=_db_cb_arch if job is not None else None,
+                ):
+                    if job is not None and job.is_cancelled:
+                        cancelled_mid_run = True
+                        break
+                    raw_wxid = str(cmeta["username"])
+                    kind = str(cmeta.get("kind") or "私聊")
+                    if use_pseudo:
+                        pub_sid = _get_pseudonym(st, raw_wxid, kind)
+                        pub_disp = pub_sid
+                        pub_remark = ""
+                        pub_nick = ""
+                        sender_name = "我" if msg["is_send"] else (pub_sid if kind != "群聊" else _get_pseudonym(st, msg["sender_id"], "私聊"))
+                        sender_id = "me" if msg["is_send"] else sender_name
+                    else:
+                        pub_sid = raw_wxid
+                        pub_disp = str(cmeta.get("display") or raw_wxid)
+                        pub_remark = str(cmeta.get("remark") or "")
+                        pub_nick = str(cmeta.get("nick") or "")
+                        sender_name = str(msg["sender_name"])
+                        sender_id = str(msg["sender_id"])
+                    cur_session_label = pub_disp
+                    if pub_sid not in chunk_sessions:
+                        meta_obj = {
+                            "session_id": pub_sid,
+                            "display_name": pub_disp,
+                            "kind": kind,
+                            "remark": pub_remark,
+                            "nick": pub_nick,
+                            "is_pseudonym": use_pseudo,
+                        }
+                        chunk_sessions[pub_sid] = meta_obj
+                        session_metas.setdefault(pub_sid, meta_obj)
 
-            if hits_sum > 0 and len(samples) < 12:
-                samples.append({
-                    "session": pub_disp,
-                    "before": (orig_content if orig_content != "[语音]" else orig_vt)[:120],
-                    "after": (clean_c if orig_content != "[语音]" else clean_vt)[:120],
-                })
-            if clean_vt:
-                total_vt += 1
+                    orig_content = msg["content"]
+                    orig_vt = msg["voice_transcript"]
+                    clean_c, h1 = redaction.redact_text(orig_content, red_pol)
+                    clean_vt, h2 = redaction.redact_text(orig_vt, red_pol)
+                    hits_sum = sum(h1.values()) + sum(h2.values())
+                    for d in (h1, h2):
+                        red_hit_totals.update(d)
+                    if hits_sum > 0 and len(samples) < 12:
+                        samples.append({
+                            "session": pub_disp,
+                            "before": (orig_content if orig_content != "[语音]" else orig_vt)[:120],
+                            "after": (clean_c if orig_content != "[语音]" else clean_vt)[:120],
+                        })
+                    if clean_vt:
+                        total_vt += 1
+                    toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in ("[图片]", "[动画表情]", "[语音]", "[视频]", "[通话]")) or clean_vt else ""
+                    chunk_rows.append({
+                        "session_id": pub_sid,
+                        "msg_uid": msg["msg_uid"],
+                        "local_id": msg["local_id"],
+                        "server_id": msg["server_id"],
+                        "create_time": msg["create_time"],
+                        "is_send": msg["is_send"],
+                        "sender_id": sender_id,
+                        "sender_name": sender_name,
+                        "local_type": msg["local_type"],
+                        "type_name": msg["type_name"],
+                        "content": clean_c,
+                        "voice_transcript": clean_vt,
+                        "voice_source": msg["voice_source"],
+                        "voice_duration_sec": msg["voice_duration_sec"],
+                        "tokens": toks,
+                        "redaction_level": str(red_pol["level"]),
+                        "redacted_hits": hits_sum,
+                    })
+                    session_counts[pub_disp] += 1
+                    total_scanned += 1
+                    if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
+                        session_max_ts[raw_wxid] = int(msg["create_time"])
 
-            toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in ("[图片]", "[动画表情]", "[语音]", "[视频]", "[通话]")) or clean_vt else ""
-            item = {
-                "session_id": pub_sid,
-                "msg_uid": msg["msg_uid"],
-                "local_id": msg["local_id"],
-                "server_id": msg["server_id"],
-                "create_time": msg["create_time"],
-                "is_send": msg["is_send"],
-                "sender_id": sender_id,
-                "sender_name": sender_name,
-                "local_type": msg["local_type"],
-                "type_name": msg["type_name"],
-                "content": clean_c,
-                "voice_transcript": clean_vt,
-                "voice_source": msg["voice_source"],
-                "voice_duration_sec": msg["voice_duration_sec"],
-                "tokens": toks,
-                "redaction_level": str(red_pol["level"]),
-                "redacted_hits": hits_sum,
-            }
-            buffers[pub_sid].append(item)
-            session_counts[pub_disp] += 1
-            total_scanned += 1
-            if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
-                session_max_ts[raw_wxid] = int(msg["create_time"])
+                    if len(chunk_rows) >= archive_chunk_cap:
+                        _seal_chunk()
+                    if total_scanned % 400 == 0 and job is not None:
+                        elapsed_p = max(0.05, time.monotonic() - scan_t0)
+                        rate_p = total_scanned / elapsed_p
+                        ppct = min(99.9, (total_scanned / max(1, rem_cap)) * 100.0) if rem_cap > 0 else 0.0
+                        _step("process", "running", f"{ppct:.0f}% · {chunk_seq} 包", ppct)
+                        _upd(
+                            overall_pct=15.0 + ppct * 0.37,
+                            phase_pct=ppct,
+                            current_item=f"{cur_db_label} · {cur_session_label}",
+                            detail=f"正在脱敏打包 {total_scanned:,} / {rem_cap:,} 条 · 已封装 {chunk_seq} 包（{_fmt_bytes(raw_bytes_total)} → {_fmt_bytes(gz_bytes_total)}）",
+                            metrics={
+                                "chosen_mode": "archive",
+                                "messages_scanned": total_scanned,
+                                "messages_total": rem_cap,
+                                "voice_transcripts": total_vt,
+                                "redaction_hits_total": sum(red_hit_totals.values()),
+                                "redaction_hits": dict(red_hit_totals),
+                                "rate_msg_per_sec": round(rate_p, 1),
+                                "chunks_done": chunk_seq,
+                                "raw_bytes": raw_bytes_total,
+                                "archive_bytes": gz_bytes_total,
+                            },
+                        )
+                    if max_messages > 0 and total_scanned >= max_messages:
+                        break
 
-            if len(buffers[pub_sid]) >= batch_size:
-                _flush(pub_sid)
-            elif total_scanned % 250 == 0:
-                _emit_scan_progress(force=False)
+                if not cancelled_mid_run:
+                    _seal_chunk()
+                    ratio_all = (1.0 - (gz_bytes_total / max(1, raw_bytes_total))) * 100.0 if raw_bytes_total else 0.0
+                    _step("process", "done", f"{len(arch_chunks)} 包 · 省 {ratio_all:.0f}%", 100.0)
+                    _log(f"全部分卷打包完成：{len(arch_chunks)} 个压缩包 · {_fmt_bytes(raw_bytes_total)} → {_fmt_bytes(gz_bytes_total)}（节省 {ratio_all:.1f}% 流量）", "ok")
 
-            if max_messages > 0 and total_scanned >= max_messages:
-                break
+                    # Stage B: Upload chunks & server unpacks each in 1 SQLite transaction
+                    total_chunks = len(arch_chunks)
+                    span_start = 52.0
+                    span_end = 92.0 if media_enabled else 98.0
+                    up_t0 = time.monotonic()
+                    up_bytes_done = 0
+                    msgs_uploaded_so_far = 0
+                    _step("upload", "running", f"0/{total_chunks} 包", 0.0)
+                    for cinfo in arch_chunks:
+                        if job is not None and job.is_cancelled:
+                            cancelled_mid_run = True
+                            break
+                        c_idx = int(cinfo["index"])
+                        c_path = Path(cinfo["path"])
+                        c_gz = int(cinfo["gz"])
+                        c_msgs = int(cinfo["msgs"])
+                        _upd(
+                            phase="uploading",
+                            phase_label="上传压缩包并服务端解压入库",
+                            current_item=c_path.name,
+                            detail=f"正在上传 {c_path.name}（{c_idx}/{total_chunks}，{_fmt_bytes(c_gz)}，含 {c_msgs:,} 条）…",
+                            metrics={"chunks_total": total_chunks, "chunks_done": c_idx - 1, "raw_bytes": raw_bytes_total, "archive_bytes": gz_bytes_total},
+                        )
 
-        if not cancelled_mid_run:
-            for sid_key in list(buffers.keys()):
+                        last_up_ui = 0.0
+
+                        def _up_cb(sent_b: int, tot_b: int, _ci: int = c_idx, _base: int = up_bytes_done, _name: str = c_path.name) -> None:
+                            nonlocal last_up_ui
+                            now_m = time.monotonic()
+                            if sent_b < tot_b and (now_m - last_up_ui) < 0.12:
+                                return
+                            last_up_ui = now_m
+                            cur_total_b = _base + sent_b
+                            p_pct = min(99.5, (cur_total_b / max(1, gz_bytes_total)) * 100.0)
+                            ov_pct = span_start + (p_pct / 100.0) * (span_end - span_start)
+                            spd_mb = (cur_total_b / max(0.05, now_m - up_t0)) / (1024 * 1024)
+                            _step("upload", "running", f"{_ci}/{total_chunks} 包", p_pct)
+                            _upd(
+                                overall_pct=ov_pct,
+                                phase_pct=p_pct,
+                                current_item=f"{_name} ({_ci}/{total_chunks})",
+                                detail=(
+                                    f"正在上传 {_name} · {_fmt_bytes(sent_b)} / {_fmt_bytes(tot_b)}（{spd_mb:.2f} MB/s）"
+                                    if sent_b < tot_b
+                                    else f"上传完成，服务器正在解压并单事务整理入库 {_name}…"
+                                ),
+                            )
+
+                        res_c = None
+                        last_exc: Exception | None = None
+                        ct0 = time.monotonic()
+                        for attempt in range(2):
+                            try:
+                                res_c = client.upload_archive(
+                                    c_path,
+                                    enforce_server_redaction=enforce_srv,
+                                    source_host=source_host,
+                                    progress_cb=_up_cb if job is not None else None,
+                                )
+                                break
+                            except Exception as exc:
+                                last_exc = exc
+                                if attempt == 0:
+                                    _log(f"{c_path.name} 上传波动，1.5s 后重试一次：{exc}", "warn")
+                                    time.sleep(1.5)
+                        if res_c is None:
+                            batches_failed += 1
+                            err_s = f"{c_path.name}: {last_exc}"
+                            errors.append(err_s)
+                            _log(f"压缩包入库失败：{err_s}", "err")
+                        else:
+                            ins = int(res_c.get("inserted") or 0)
+                            upd = int(res_c.get("updated") or 0)
+                            skp = int(res_c.get("skipped") or 0)
+                            total_inserted += ins
+                            total_updated += upd
+                            total_skipped += skp
+                            batches_sent += 1
+                            msgs_uploaded_so_far += c_msgs
+                            up_bytes_done += c_gz
+                            tot_ms = int((time.monotonic() - ct0) * 1000)
+                            elapsed_up = max(0.05, time.monotonic() - up_t0)
+                            rate_msg = msgs_uploaded_so_far / elapsed_up
+                            eta_up = int(max(0.0, (total_scanned - msgs_uploaded_so_far) / rate_msg)) if (total_scanned > msgs_uploaded_so_far and rate_msg > 1) else 0
+                            _log(
+                                f"已入库 {c_path.name}（{c_idx}/{total_chunks}）→ 写入 {ins:,} / 更新 {upd:,} / 跳过 {skp:,} · "
+                                f"解压 {res_c.get('unpack_ms', 0)}ms + 入库 {res_c.get('db_ms', 0)}ms（总 {tot_ms}ms）",
+                                "ok",
+                            )
+                            pct_now = (c_idx / max(1, total_chunks)) * 100.0
+                            _step("upload", "running", f"{c_idx}/{total_chunks} 包", pct_now)
+                            _upd(
+                                overall_pct=span_start + (pct_now / 100.0) * (span_end - span_start),
+                                phase_pct=pct_now,
+                                detail=f"已完成 {c_idx}/{total_chunks} 包 · 累计写入 {total_inserted:,} / 更新 {total_updated:,} / 跳过 {total_skipped:,} 条",
+                                metrics={
+                                    "chunks_done": c_idx,
+                                    "chunks_total": total_chunks,
+                                    "inserted": total_inserted,
+                                    "updated": total_updated,
+                                    "skipped": total_skipped,
+                                    "batches_sent": batches_sent,
+                                    "batches_failed": batches_failed,
+                                    "rate_msg_per_sec": round(rate_msg, 1),
+                                    "eta_sec": eta_up,
+                                    "raw_bytes": raw_bytes_total,
+                                    "archive_bytes": gz_bytes_total,
+                                },
+                            )
+                    if cancelled_mid_run:
+                        _step("upload", "skipped", f"已上传 {batches_sent}/{total_chunks} 包")
+                    else:
+                        _step("upload", "done" if not errors else "error", f"{batches_sent}/{total_chunks} 包完成", 100.0)
+                else:
+                    _step("process", "skipped", f"已扫描 {total_scanned:,} 条后停止")
+                    _step("upload", "skipped", "未开始")
+            finally:
+                arch_ctx.cleanup()
+        else:
+            # ── Lightweight streaming batch mode (small incremental delta or dry-run) ──
+            _step("process", "running", "0%", 0.0)
+            if not dry_run:
+                _step("upload", "skipped", "流式直传模式", 100.0)
+            scan_t0 = time.monotonic()
+            _upd(
+                phase="scanning",
+                phase_label="预演脱敏" if dry_run else "流式扫描脱敏与批量上传",
+                overall_pct=15.0,
+                phase_pct=0.0,
+                detail=decision_msg,
+                metrics={
+                    "chosen_mode": chosen_mode,
+                    "dbs_done": 0,
+                    "dbs_total": db_total_now,
+                    "sessions_matched": int(plan["matched_sessions"]),
+                    "messages_total": rem_cap,
+                },
+            )
+
+            def _db_cb(idx: int, tot: int, name: str) -> None:
+                nonlocal cur_db_label, db_index_now, db_total_now
+                db_index_now = idx
+                db_total_now = tot
+                cur_db_label = f"{name} ({idx}/{tot})"
+                _log(f"正在处理消息分片 {name} ({idx}/{tot})")
+                _emit_scan_progress(force=True)
+
+            for cmeta, msg in wechat_local.iter_messages(
+                read_dir,
+                my_wxid,
+                contacts,
+                allowed_sessions=allowed,
+                cursors=cursors,
+                date_from_ts=date_floor,
+                include_vt=include_vt,
+                whisper_map=whisper_map,
+                db_cb=_db_cb if job is not None else None,
+            ):
                 if job is not None and job.is_cancelled:
                     cancelled_mid_run = True
                     break
-                _flush(sid_key)
-        else:
-            for buf in buffers.values():
-                buf.clear()
 
-        if cancelled_mid_run:
-            _step("process", "skipped", f"已处理 {total_scanned:,} 条后停止")
-            _log(f"已安全停止：本次已扫描 {total_scanned:,} 条，已安全写入 {total_inserted:,} 条（本地游标未推进，下次同步自动幂等续传）", "warn")
-        else:
-            _step("process", "done", f"{total_scanned:,} 条完成", 100.0)
-            _emit_scan_progress(force=True)
-            _log(
-                f"消息处理完成：扫描 {total_scanned:,} 条 · 语音转写 {total_vt:,} 条 · 脱敏命中 {sum(red_hit_totals.values()):,} 处"
-                + ("" if dry_run else f" · 写入 {total_inserted:,} / 更新 {total_updated:,} / 跳过 {total_skipped:,}"),
-                "ok" if not errors else "warn",
-            )
+                raw_wxid = str(cmeta["username"])
+                kind = str(cmeta.get("kind") or "私聊")
+                if use_pseudo:
+                    pub_sid = _get_pseudonym(st, raw_wxid, kind)
+                    pub_disp = pub_sid
+                    pub_remark = ""
+                    pub_nick = ""
+                    sender_name = "我" if msg["is_send"] else (pub_sid if kind != "群聊" else _get_pseudonym(st, msg["sender_id"], "私聊"))
+                    sender_id = "me" if msg["is_send"] else sender_name
+                else:
+                    pub_sid = raw_wxid
+                    pub_disp = str(cmeta.get("display") or raw_wxid)
+                    pub_remark = str(cmeta.get("remark") or "")
+                    pub_nick = str(cmeta.get("nick") or "")
+                    sender_name = str(msg["sender_name"])
+                    sender_id = str(msg["sender_id"])
+                cur_session_label = pub_disp
+
+                if pub_sid not in session_metas:
+                    session_metas[pub_sid] = {
+                        "session_id": pub_sid,
+                        "display_name": pub_disp,
+                        "kind": kind,
+                        "remark": pub_remark,
+                        "nick": pub_nick,
+                        "is_pseudonym": use_pseudo,
+                    }
+
+                orig_content = msg["content"]
+                orig_vt = msg["voice_transcript"]
+                clean_c, h1 = redaction.redact_text(orig_content, red_pol)
+                clean_vt, h2 = redaction.redact_text(orig_vt, red_pol)
+                hits_sum = sum(h1.values()) + sum(h2.values())
+                for d in (h1, h2):
+                    red_hit_totals.update(d)
+
+                if hits_sum > 0 and len(samples) < 12:
+                    samples.append({
+                        "session": pub_disp,
+                        "before": (orig_content if orig_content != "[语音]" else orig_vt)[:120],
+                        "after": (clean_c if orig_content != "[语音]" else clean_vt)[:120],
+                    })
+                if clean_vt:
+                    total_vt += 1
+
+                toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in ("[图片]", "[动画表情]", "[语音]", "[视频]", "[通话]")) or clean_vt else ""
+                item = {
+                    "session_id": pub_sid,
+                    "msg_uid": msg["msg_uid"],
+                    "local_id": msg["local_id"],
+                    "server_id": msg["server_id"],
+                    "create_time": msg["create_time"],
+                    "is_send": msg["is_send"],
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "local_type": msg["local_type"],
+                    "type_name": msg["type_name"],
+                    "content": clean_c,
+                    "voice_transcript": clean_vt,
+                    "voice_source": msg["voice_source"],
+                    "voice_duration_sec": msg["voice_duration_sec"],
+                    "tokens": toks,
+                    "redaction_level": str(red_pol["level"]),
+                    "redacted_hits": hits_sum,
+                }
+                buffers[pub_sid].append(item)
+                session_counts[pub_disp] += 1
+                total_scanned += 1
+                if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
+                    session_max_ts[raw_wxid] = int(msg["create_time"])
+
+                if len(buffers[pub_sid]) >= batch_size:
+                    _flush(pub_sid)
+                elif total_scanned % 250 == 0:
+                    _emit_scan_progress(force=False)
+
+                if max_messages > 0 and total_scanned >= max_messages:
+                    break
+
+            if not cancelled_mid_run:
+                for sid_key in list(buffers.keys()):
+                    if job is not None and job.is_cancelled:
+                        cancelled_mid_run = True
+                        break
+                    _flush(sid_key)
+            else:
+                for buf in buffers.values():
+                    buf.clear()
+
+            if cancelled_mid_run:
+                _step("process", "skipped", f"已处理 {total_scanned:,} 条后停止")
+                _log(f"已安全停止：本次已扫描 {total_scanned:,} 条，已安全写入 {total_inserted:,} 条（本地游标未推进，下次同步自动幂等续传）", "warn")
+            else:
+                _step("process", "done", f"{total_scanned:,} 条完成", 100.0)
+                _emit_scan_progress(force=True)
+                _log(
+                    f"消息处理完成：扫描 {total_scanned:,} 条 · 语音转写 {total_vt:,} 条 · 脱敏命中 {sum(red_hit_totals.values()):,} 处"
+                    + ("" if dry_run else f" · 写入 {total_inserted:,} / 更新 {total_updated:,} / 跳过 {total_skipped:,}"),
+                    "ok" if not errors else "warn",
+                )
 
         # Optional media upload (DEFAULT OFF)
         media_summary: dict[str, Any] = {"enabled": False, "uploaded": 0, "skipped": 0}
@@ -598,6 +969,7 @@ def run_sync(
         "ok": (not cancelled_mid_run) and len(errors) == 0,
         "cancelled": cancelled_mid_run,
         "dry_run": dry_run,
+        "sync_mode": chosen_mode,
         "decrypted_dir": str(dec_dir),
         "elapsed_sec": elapsed,
         "jieba_enabled": _HAS_JIEBA,

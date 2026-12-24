@@ -41,6 +41,7 @@ STATE_DIR = Path(os.environ.get("WX_MCP_STATE_DIR", "/var/lib/wechat-mcp"))
 DB_PATH = Path(os.environ.get("WX_MCP_DB_PATH", str(STATE_DIR / "chat.db")))
 MEDIA_DIR = Path(os.environ.get("WX_MCP_MEDIA_DIR", str(STATE_DIR / "media")))
 MAX_JSON_BODY = 16 * 1024 * 1024
+MAX_ARCHIVE_BODY = 32 * 1024 * 1024
 MAX_MEDIA_BODY = 120 * 1024 * 1024
 ADMIN_COOKIE = "wx_admin_session"
 
@@ -657,6 +658,34 @@ def make_handler(state: AppState):
                     self._reply_json(exc.status, {"error": exc.code, "message": exc.message})
                     return
                 self._audit(ctx["key_id"], "ingest", "batch", {"n": len(body.get("items") or [])}, res["inserted"] + res["updated"], True, "", t0)
+                self._reply_json(200, res)
+                return
+
+            if path == "/ingest/archive":
+                ctx = self._require_scope("ingest", "ingest")
+                if not ctx:
+                    return
+                t0 = time.time()
+                raw, err = self._read_body(MAX_ARCHIVE_BODY)
+                if err is not None or not raw:
+                    self._reply_json(err or 400, {"error": "invalid_archive_body"})
+                    return
+                enforce_red = (self.headers.get("X-Enforce-Redaction") or "1").strip() != "0"
+                src_host = (self.headers.get("X-Source-Host") or "").strip()[:64]
+                try:
+                    with state.lock:
+                        res = db.upsert_archive(
+                            state.conn,
+                            raw,
+                            enforce_server_redaction=enforce_red,
+                            source_host=src_host,
+                        )
+                        auth.touch_key(state.conn, ctx["key_id"])
+                except db.StoreError as exc:
+                    self._audit(ctx["key_id"], "ingest", "archive", {"bytes": len(raw)}, 0, False, exc.code, t0)
+                    self._reply_json(exc.status, {"error": exc.code, "message": exc.message})
+                    return
+                self._audit(ctx["key_id"], "ingest", "archive", {"bytes": len(raw), "unpacked": res["unpacked_bytes"]}, res["inserted"] + res["updated"], True, "", t0)
                 self._reply_json(200, res)
                 return
 

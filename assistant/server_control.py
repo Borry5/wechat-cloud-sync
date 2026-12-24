@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 
 class ServerClientError(Exception):
@@ -153,3 +156,72 @@ class ServerClient:
             "mime": mime,
             "data_b64": base64.b64encode(data).decode("ascii"),
         })
+
+    def upload_archive(
+        self,
+        archive_path: Path,
+        *,
+        enforce_server_redaction: bool = True,
+        source_host: str = "",
+        progress_cb: Callable[[int, int], None] | None = None,
+        timeout_sec: int = 180,
+    ) -> dict[str, Any]:
+        """Stream a .tar.gz chunk archive to /ingest/archive with byte-level upload progress."""
+        if not self.base_url:
+            raise ServerClientError("请先在高级设置里填写服务器地址")
+        if not self.admin_key:
+            raise ServerClientError("请先在高级设置里填写管理员/写入 Key (sk-wx-a-...)")
+        parts = urllib.parse.urlsplit(self.base_url.rstrip("/") + "/ingest/archive")
+        host = parts.hostname or ""
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        total_bytes = archive_path.stat().st_size
+        conn_timeout = max(self.timeout, timeout_sec)
+        if parts.scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=conn_timeout, context=self._ssl_ctx())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=conn_timeout)
+        headers = {
+            "Authorization": f"Bearer {self.admin_key}",
+            "Content-Type": "application/gzip",
+            "Content-Length": str(total_bytes),
+            "Accept": "application/json",
+            "X-Enforce-Redaction": "1" if enforce_server_redaction else "0",
+            "X-Source-Host": source_host[:64],
+        }
+        if self.comm_key:
+            headers["X-Comm-Key"] = self.comm_key
+        try:
+            conn.putrequest("POST", path)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            sent = 0
+            with open(archive_path, "rb") as rf:
+                while True:
+                    chunk = rf.read(64 * 1024)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+                    sent += len(chunk)
+                    if progress_cb:
+                        progress_cb(sent, total_bytes)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                code = ""
+                detail = ""
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                    code = str(parsed.get("error") or "")
+                    detail = str(parsed.get("message") or code)
+                except Exception:
+                    detail = raw.decode("utf-8", "ignore")[:200]
+                raise ServerClientError(f"HTTP {resp.status}: {detail or resp.reason}", status=resp.status, code=code)
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except ServerClientError:
+            raise
+        except Exception as exc:
+            raise ServerClientError(f"压缩包上传失败: {exc}") from exc
+        finally:
+            conn.close()

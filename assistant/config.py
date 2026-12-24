@@ -76,6 +76,9 @@ def default_config() -> dict[str, Any]:
             "batch_size": 300,
             "throttle_ms": 50,
             "enforce_server_redaction": True,
+            "sync_mode": "auto",  # auto | archive | stream
+            "archive_threshold": 2000,
+            "archive_chunk_messages": 25000,
         },
         "local": {
             "wechat_data_root": default_wechat_data_root(),

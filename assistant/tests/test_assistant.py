@@ -207,6 +207,32 @@ class TestAssistantEndToEnd(unittest.TestCase):
         assert snap2 is not None
         self.assertEqual(snap2["status"], "cancelled")
 
+    def test_archive_sync_mode_end_to_end(self) -> None:
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["server"]["sync_mode"] = "archive"
+        mgr = jobs.JobManager()
+        steps = sync_engine.sync_steps_definition(dry_run=False, use_snapshot=True, media_enabled=False)
+        ok, _ = mgr.start(
+            kind="sync",
+            title="Archive Test",
+            steps=steps,
+            worker=lambda h: sync_engine.run_sync(cfg, dry_run=False, full_rescan=True, job=h),
+        )
+        self.assertTrue(ok)
+        snap = None
+        for _ in range(100):
+            snap = mgr.snapshot(since_seq=0)
+            if snap and snap["status"] != "running":
+                break
+            import time
+            time.sleep(0.05)
+        assert snap is not None
+        self.assertEqual(snap["status"], "done", msg=str(snap.get("error")))
+        self.assertEqual(snap["result"]["sync_mode"], "archive")
+        self.assertEqual(snap["result"]["inserted"], 2)
+        self.assertEqual(snap["metrics"]["chosen_mode"], "archive")
+        self.assertEqual(snap["metrics"]["chunks_done"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
