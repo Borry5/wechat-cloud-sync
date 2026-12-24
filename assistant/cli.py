@@ -38,9 +38,19 @@ def main() -> int:
     p_prev.add_argument("--full", action="store_true")
     p_prev.add_argument("--limit", type=int, default=0)
 
-    p_sync = sub.add_parser("sync", help="Run incremental desensitized sync to cloud server")
+    p_sync = sub.add_parser("sync", help="Run incremental sync to cloud server (auto-decision archive/stream)")
     p_sync.add_argument("--full", action="store_true")
     p_sync.add_argument("--limit", type=int, default=0)
+    p_sync.add_argument("--mode", choices=["auto", "archive", "stream"], default="")
+    p_sync.add_argument("--only-private", action="store_true")
+    p_sync.add_argument("--only-groups", action="store_true")
+
+    p_stt = sub.add_parser("stt-sync", help="Offline Whisper voice-to-text from media_*.db, uploading ONLY transcripts (no audio)")
+    p_stt.add_argument("--order", default="private,group", help="Comma order: private,group")
+    p_stt.add_argument("--batch-size", type=int, default=48)
+    p_stt.add_argument("--upload-every", type=int, default=400)
+    p_stt.add_argument("--limit", type=int, default=0)
+    p_stt.add_argument("--no-push", action="store_true")
 
     sub.add_parser("status", help="Show local & cloud status")
 
@@ -77,7 +87,33 @@ def main() -> int:
         _print_json(sync_engine.run_sync(cfg, dry_run=True, full_rescan=args.full, max_messages=args.limit))
         return 0
     if args.cmd == "sync":
+        if args.mode:
+            cfg["server"]["sync_mode"] = args.mode
+        if args.only_private:
+            cfg["scope"]["include_private"] = True
+            cfg["scope"]["include_groups"] = False
+            cfg["scope"]["include_official"] = False
+            cfg["scope"]["include_system"] = False
+        elif args.only_groups:
+            cfg["scope"]["include_private"] = False
+            cfg["scope"]["include_groups"] = True
+            cfg["scope"]["include_official"] = False
+            cfg["scope"]["include_system"] = False
         res = sync_engine.run_sync(cfg, dry_run=False, full_rescan=args.full, max_messages=args.limit)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "stt-sync":
+        kmap = {"private": "私聊", "group": "群聊", "私聊": "私聊", "群聊": "群聊"}
+        kinds = tuple(kmap[x.strip().lower()] for x in args.order.split(",") if x.strip().lower() in kmap) or ("私聊", "群聊")
+        res = voice_stt.transcribe_from_media_dbs(
+            cfg,
+            kinds=kinds,
+            batch_size=args.batch_size,
+            limit=args.limit,
+            push_to_cloud=not args.no_push,
+            upload_every=args.upload_every,
+            stdout_progress=True,
+        )
         _print_json(res)
         return 0 if res.get("ok") else 1
     if args.cmd == "status":

@@ -363,36 +363,51 @@ def format_message(base_type: int, raw_content: str, packed: bytes | None, is_gr
 
 
 def load_whisper_cache(export_home: Path) -> dict[tuple[str, int, int], str]:
-    """Scan existing exports/*/ai_ready/whisper_cache.jsonl if available."""
+    """Scan persistent global voice_transcripts_cache.jsonl + existing exports/*/ai_ready/whisper_cache.jsonl."""
     out: dict[tuple[str, int, int], str] = {}
+    # 1. Existing per-export caches
     exp_dir = export_home / "exports"
-    if not exp_dir.is_dir():
-        return out
-    for cache_f in exp_dir.rglob("whisper_cache.jsonl"):
-        if cache_f.name.startswith("._"):
-            continue
-        # Match sibling *.json export to map mediaFile -> (wxid, createTime, localId)
-        parent_exp = cache_f.parent.parent
-        json_files = [p for p in parent_exp.glob("*.json") if p.name != "manifest.json" and not p.name.startswith("._")]
-        if not json_files:
-            continue
-        try:
-            cache_map: dict[str, str] = {}
-            for ln in cache_f.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if ln.strip():
-                    obj = json.loads(ln)
-                    if obj.get("mediaFile") and obj.get("text"):
-                        cache_map[str(obj["mediaFile"])] = str(obj["text"]).strip()
-            if not cache_map:
+    if exp_dir.is_dir():
+        for cache_f in exp_dir.rglob("whisper_cache.jsonl"):
+            if cache_f.name.startswith("._"):
                 continue
-            exp_data = json.loads(json_files[0].read_text(encoding="utf-8", errors="ignore"))
-            wxid = str((exp_data.get("session") or {}).get("wxid") or "")
-            for msg in exp_data.get("messages") or []:
-                mf = str(msg.get("mediaFile") or "")
-                if mf in cache_map:
-                    out[(wxid, int(msg.get("createTime") or 0), int(msg.get("localId") or 0))] = cache_map[mf]
-        except Exception:
-            continue
+            parent_exp = cache_f.parent.parent
+            json_files = [p for p in parent_exp.glob("*.json") if p.name != "manifest.json" and not p.name.startswith("._")]
+            if not json_files:
+                continue
+            try:
+                cache_map: dict[str, str] = {}
+                for ln in cache_f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.strip():
+                        obj = json.loads(ln)
+                        if obj.get("mediaFile") and obj.get("text"):
+                            cache_map[str(obj["mediaFile"])] = str(obj["text"]).strip()
+                if not cache_map:
+                    continue
+                exp_data = json.loads(json_files[0].read_text(encoding="utf-8", errors="ignore"))
+                wxid = str((exp_data.get("session") or {}).get("wxid") or "")
+                for msg in exp_data.get("messages") or []:
+                    mf = str(msg.get("mediaFile") or "")
+                    if mf in cache_map:
+                        out[(wxid, int(msg.get("createTime") or 0), int(msg.get("localId") or 0))] = cache_map[mf]
+            except Exception:
+                continue
+    # 2. Global resumable media_*.db STT cache (~/.wechat-cloud-sync/voice_transcripts_cache.jsonl)
+    try:
+        import config
+        gcp = config.default_config_dir() / "voice_transcripts_cache.jsonl"
+        if gcp.is_file():
+            with open(gcp, "r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    if not ln.strip():
+                        continue
+                    obj = json.loads(ln)
+                    sid = str(obj.get("session_id") or "")
+                    txt = str(obj.get("text") or "").strip()
+                    if sid and txt:
+                        out[(sid, int(obj.get("create_time") or 0), int(obj.get("local_id") or 0))] = txt
+    except Exception:
+        pass
     return out
 
 

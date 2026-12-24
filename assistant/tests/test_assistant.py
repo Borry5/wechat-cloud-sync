@@ -233,6 +233,22 @@ class TestAssistantEndToEnd(unittest.TestCase):
         self.assertEqual(snap["metrics"]["chosen_mode"], "archive")
         self.assertEqual(snap["metrics"]["chunks_done"], 1)
 
+    def test_stt_hallucination_filter_and_global_cache(self) -> None:
+        import voice_stt
+
+        self.assertEqual(voice_stt.clean_whisper_text("(字幕製作:三馬兄)"), "")
+        self.assertEqual(voice_stt.clean_whisper_text("请不吝点赞订阅"), "")
+        self.assertEqual(voice_stt.clean_whisper_text("  明天下午三点见  "), "明天下午三点见")
+
+        cp = voice_stt.stt_cache_path()
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(
+            json.dumps({"session_id": "wxid_alice", "create_time": 1735689660, "local_id": 2, "text": "本地缓存转写"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        merged = wechat_local.load_whisper_cache(self.base / "export")
+        self.assertEqual(merged.get(("wxid_alice", 1735689660, 2)), "本地缓存转写")
+
 
 if __name__ == "__main__":
     unittest.main()

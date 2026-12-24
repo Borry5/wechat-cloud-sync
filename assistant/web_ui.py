@@ -337,6 +337,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn" id="btn-dry" onclick="runSync(true, false)">🔍 预览脱敏 (Dry-Run)</button>
         <button class="btn pri" id="btn-sync" onclick="runSync(false, false)">🚀 立即增量同步</button>
         <button class="btn" id="btn-full" onclick="runSync(false, true)">♻️ 全量重扫校验</button>
+        <button class="btn ok" id="btn-stt" onclick="runSttSync()" title="仅读取本地 media_*.db 解码转写为文字后回传，绝不上传任何音频文件">🎙 语音全转文字(仅传字)</button>
+        <select id="quick-scope" title="同步范围快捷切换" onchange="applyQuickScope()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
+          <option value="both">私聊 + 群聊</option>
+          <option value="private">仅私聊</option>
+          <option value="group">仅群聊</option>
+        </select>
         <select id="quick-sync-mode" title="传输策略" onchange="syncQuickMode()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
           <option value="auto">🧠 自动决策（推荐）</option>
           <option value="archive">📦 强制压缩打包上传</option>
@@ -781,6 +787,7 @@ function fillForm(cfg) {
   const s = cfg.scope, m = s.media_sync, r = cfg.redaction, l = cfg.local, sv = cfg.server;
   document.getElementById("s-priv").checked = !!s.include_private;
   document.getElementById("s-grp").checked = !!s.include_groups;
+  document.getElementById("quick-scope").value = (s.include_private && s.include_groups) ? "both" : (s.include_groups ? "group" : "private");
   document.getElementById("s-off").checked = !!s.include_official;
   document.getElementById("s-sys").checked = !!s.include_system;
   document.getElementById("s-vt").checked = !!s.include_voice_transcripts;
@@ -904,7 +911,7 @@ async function saveCfg() {
 }
 
 function setBusyButtons(busy) {
-  ["btn-dry", "btn-sync", "btn-full", "btn-dec", "btn-dec-cap"].forEach(id => {
+  ["btn-dry", "btn-sync", "btn-full", "btn-stt", "btn-dec", "btn-dec-cap"].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = busy;
   });
@@ -1167,6 +1174,22 @@ async function refreshStatus() {
 
 function syncQuickMode() {
   document.getElementById("a-mode").value = document.getElementById("quick-sync-mode").value;
+}
+
+function applyQuickScope() {
+  const v = document.getElementById("quick-scope").value;
+  document.getElementById("s-priv").checked = (v === "both" || v === "private");
+  document.getElementById("s-grp").checked = (v === "both" || v === "group");
+}
+
+async function runSttSync() {
+  await saveCfg();
+  const v = document.getElementById("quick-scope").value;
+  const r = await api("/api/stt-sync", { scope: v, push: true });
+  if (!r.ok) return toast(r.error || "启动语音转写失败");
+  if (r.job) renderJob(r.job);
+  schedulePoll(250);
+  toast("已启动离线语音转文字任务（仅回传文字，不上传音频）");
 }
 
 async function runSync(dry, full) {
@@ -1714,6 +1737,24 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 return
             if path == "/api/jobs/cancel":
                 self._reply_json(200, job_mgr.cancel(str(body.get("job_id") or "")))
+                return
+            if path == "/api/stt-sync":
+                cfg = config.load_config()
+                sc = str(body.get("scope") or "both")
+                kinds = ("私聊",) if sc == "private" else (("群聊",) if sc == "group" else ("私聊", "群聊"))
+                push = bool(body.get("push", True))
+                steps = [
+                    {"key": "scan", "label": "扫描语音库"},
+                    {"key": "stt", "label": "离线转文字"},
+                    {"key": "upload", "label": "仅回传文字"},
+                ]
+                ok, payload = job_mgr.start(
+                    kind="stt",
+                    title=f"离线语音转文字（{' → '.join(kinds)} · 不上传音频）",
+                    steps=steps,
+                    worker=lambda h: voice_stt.transcribe_from_media_dbs(cfg, kinds=kinds, push_to_cloud=push, job=h),
+                )
+                self._reply_json(200 if ok else 409, payload)
                 return
             if path == "/api/sync":
                 cfg = config.load_config()
