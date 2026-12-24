@@ -6,7 +6,7 @@ set -euo pipefail
 #   bash packaging/build_macos_dmg.sh [--version 1.0.0] [--out-dir ~/Desktop] [--install-app] [--no-dmg]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.5.0"
+VERSION="1.5.1"
 OUT_DIR="${HOME}/Desktop"
 INSTALL_APP=0
 MAKE_DMG=1

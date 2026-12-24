@@ -216,6 +216,52 @@ class TestServerEndToEnd(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(d1["deleted_messages"], 2)
 
+    def test_upsert_updates_is_send_and_preserves_voice_source(self) -> None:
+        # Simulate prior wrong ingest (is_send=0 on both srv: and loc:...:0 rows)
+        st, _ = self._req("POST", "/ingest/batch", {
+            "session": {"session_id": "wxid_bob", "display_name": "Bob", "kind": "私聊"},
+            "items": [
+                {
+                    "msg_uid": "srv:9001", "local_id": 1, "server_id": 9001, "create_time": 1735689600,
+                    "is_send": 0, "sender_id": "wxid_bob", "sender_name": "Bob",
+                    "local_type": 34, "content": "[语音]", "voice_transcript": "你好呀", "voice_source": "sensevoice_local",
+                },
+                {
+                    "msg_uid": "loc:2:1735689660:0", "local_id": 2, "server_id": 0, "create_time": 1735689660,
+                    "is_send": 0, "sender_id": "wxid_bob", "sender_name": "Bob",
+                    "local_type": 1, "content": "本地发送",
+                },
+            ],
+        }, self.admin_key)
+        self.assertEqual(st, 200)
+        # Re-upsert corrected is_send=1 (voice_source passed as whisper_local should NOT clobber sensevoice_local)
+        st, res = self._req("POST", "/ingest/batch", {
+            "session": {"session_id": "wxid_bob", "display_name": "Bob", "kind": "私聊"},
+            "items": [
+                {
+                    "msg_uid": "srv:9001", "local_id": 1, "server_id": 9001, "create_time": 1735689600,
+                    "is_send": 1, "sender_id": "wxid_me", "sender_name": "我",
+                    "local_type": 34, "content": "[语音]", "voice_transcript": "你好呀", "voice_source": "whisper_local",
+                },
+                {
+                    "msg_uid": "loc:2:1735689660:1", "local_id": 2, "server_id": 0, "create_time": 1735689660,
+                    "is_send": 1, "sender_id": "wxid_me", "sender_name": "我",
+                    "local_type": 1, "content": "本地发送",
+                },
+            ],
+        }, self.admin_key)
+        self.assertEqual(st, 200)
+        self.assertEqual(res["inserted"], 0)
+        self.assertEqual(res["updated"], 2)
+        rows = self.state.conn.execute(
+            "SELECT msg_uid, is_send, sender_name, voice_source FROM messages WHERE session_id='wxid_bob' ORDER BY create_time ASC"
+        ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual((rows[0]["is_send"], rows[0]["sender_name"], rows[0]["voice_source"]), (1, "我", "sensevoice_local"))
+        self.assertEqual((rows[1]["msg_uid"], rows[1]["is_send"], rows[1]["sender_name"]), ("loc:2:1735689660:1", 1, "我"))
+        sess = self.state.conn.execute("SELECT msg_count, me_count FROM sessions WHERE session_id='wxid_bob'").fetchone()
+        self.assertEqual((sess["msg_count"], sess["me_count"]), (2, 2))
+
     def test_archive_ingest_and_path_traversal_guard(self) -> None:
         import io
         import tarfile

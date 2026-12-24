@@ -211,9 +211,17 @@ def _time_fields(ts: int) -> tuple[str, str, int]:
 
 
 def _content_hash(
-    content: str, voice_transcript: str, tokens: str, redaction_level: str, has_media: int, media_id: str | None
+    content: str,
+    voice_transcript: str,
+    tokens: str,
+    redaction_level: str,
+    has_media: int,
+    media_id: str | None,
+    is_send: int = 0,
+    sender_id: str = "",
+    sender_name: str = "",
 ) -> str:
-    payload = f"{content}\x1f{voice_transcript}\x1f{tokens}\x1f{redaction_level}\x1f{has_media}\x1f{media_id or ''}"
+    payload = f"{content}\x1f{voice_transcript}\x1f{tokens}\x1f{redaction_level}\x1f{has_media}\x1f{media_id or ''}\x1f{1 if is_send else 0}\x1f{sender_id}\x1f{sender_name}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
 
 
@@ -352,7 +360,7 @@ def upsert_batch(
 
         total_redacted_hits += red_hits
         day, ym, hour = _time_fields(ct)
-        chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id)
+        chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id, is_send, sender_id, sender_name)
 
         # Ensure session row exists even when session metadata wasn't passed separately
         if sid not in touched_sessions:
@@ -363,9 +371,15 @@ def upsert_batch(
             touched_sessions.add(sid)
 
         existing = conn.execute(
-            "SELECT id, content_hash FROM messages WHERE session_id = ? AND msg_uid = ?",
+            "SELECT id, msg_uid, content_hash, voice_transcript, voice_source FROM messages WHERE session_id = ? AND msg_uid = ?",
             (sid, msg_uid),
         ).fetchone()
+        if existing is None and server_id == 0 and msg_uid.startswith("loc:"):
+            alt_uid = f"loc:{local_id}:{ct}:{0 if is_send else 1}"
+            existing = conn.execute(
+                "SELECT id, msg_uid, content_hash, voice_transcript, voice_source FROM messages WHERE session_id = ? AND msg_uid = ?",
+                (sid, alt_uid),
+            ).fetchone()
         if existing is None:
             cur = conn.execute(
                 """
@@ -387,18 +401,25 @@ def upsert_batch(
             )
             _sync_fts_row(conn, int(cur.lastrowid), tokens, content, voice_transcript)
             inserted += 1
-        elif existing["content_hash"] != chash:
+        elif existing["content_hash"] != chash or existing["msg_uid"] != msg_uid:
             row_id = int(existing["id"])
+            keep_vsrc = (
+                str(existing["voice_source"])
+                if (voice_transcript and voice_transcript == str(existing["voice_transcript"]) and str(existing["voice_source"]))
+                else voice_source
+            )
             conn.execute(
                 """
                 UPDATE messages SET
+                  msg_uid = ?, sender_id = ?, sender_name = ?, is_send = ?,
                   content = ?, voice_transcript = ?, voice_source = ?, voice_duration_sec = ?,
                   tokens = ?, redaction_level = ?, redacted_hits = ?,
                   has_media = ?, media_id = ?, content_hash = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
-                    content, voice_transcript, voice_source, voice_dur,
+                    msg_uid, sender_id, sender_name, is_send,
+                    content, voice_transcript, keep_vsrc, voice_dur,
                     tokens, client_red_level, red_hits,
                     has_media, media_id, chash, moment, row_id,
                 ),
@@ -580,13 +601,22 @@ def upsert_archive(
 
                 total_redacted_hits += red_hits
                 day, ym, hour = _time_fields(ct)
-                chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id)
+                chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id, is_send, sender_id, sender_name)
 
                 if sid not in touched_sessions:
                     conn.execute("INSERT OR IGNORE INTO sessions(session_id, display_name, updated_at) VALUES (?, ?, ?)", (sid, sid, moment))
                     touched_sessions.add(sid)
 
-                existing = conn.execute("SELECT id, content_hash FROM messages WHERE session_id = ? AND msg_uid = ?", (sid, msg_uid)).fetchone()
+                existing = conn.execute(
+                    "SELECT id, msg_uid, content_hash, voice_transcript, voice_source FROM messages WHERE session_id = ? AND msg_uid = ?",
+                    (sid, msg_uid),
+                ).fetchone()
+                if existing is None and server_id == 0 and msg_uid.startswith("loc:"):
+                    alt_uid = f"loc:{local_id}:{ct}:{0 if is_send else 1}"
+                    existing = conn.execute(
+                        "SELECT id, msg_uid, content_hash, voice_transcript, voice_source FROM messages WHERE session_id = ? AND msg_uid = ?",
+                        (sid, alt_uid),
+                    ).fetchone()
                 if existing is None:
                     cur = conn.execute(
                         """
@@ -608,18 +638,25 @@ def upsert_archive(
                     )
                     _sync_fts_row(conn, int(cur.lastrowid), tokens, content, voice_transcript)
                     inserted += 1
-                elif existing["content_hash"] != chash:
+                elif existing["content_hash"] != chash or existing["msg_uid"] != msg_uid:
                     row_id = int(existing["id"])
+                    keep_vsrc = (
+                        str(existing["voice_source"])
+                        if (voice_transcript and voice_transcript == str(existing["voice_transcript"]) and str(existing["voice_source"]))
+                        else voice_source
+                    )
                     conn.execute(
                         """
                         UPDATE messages SET
+                          msg_uid = ?, sender_id = ?, sender_name = ?, is_send = ?,
                           content = ?, voice_transcript = ?, voice_source = ?, voice_duration_sec = ?,
                           tokens = ?, redaction_level = ?, redacted_hits = ?,
                           has_media = ?, media_id = ?, content_hash = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (
-                            content, voice_transcript, voice_source, voice_dur,
+                            msg_uid, sender_id, sender_name, is_send,
+                            content, voice_transcript, keep_vsrc, voice_dur,
                             tokens, client_red_level, red_hits,
                             has_media, media_id, chash, moment, row_id,
                         ),
@@ -678,7 +715,7 @@ def apply_redaction_retroactive(conn: sqlite3.Connection, policy: dict[str, Any]
     while True:
         rows = conn.execute(
             """
-            SELECT id, content, voice_transcript, voice_source, tokens,
+            SELECT id, is_send, sender_id, sender_name, content, voice_transcript, voice_source, tokens,
                    redacted_hits, has_media, media_id
             FROM messages WHERE id > ? ORDER BY id ASC LIMIT 500
             """,
@@ -697,7 +734,10 @@ def apply_redaction_retroactive(conn: sqlite3.Connection, policy: dict[str, Any]
                 for d in (h1, h2, h3):
                     hit_totals.update(d)
                 total_hits = int(r["redacted_hits"] or 0) + hits_here
-                chash = _content_hash(new_c, new_v, new_t, str(pol["level"]), int(r["has_media"] or 0), r["media_id"])
+                chash = _content_hash(
+                    new_c, new_v, new_t, str(pol["level"]), int(r["has_media"] or 0), r["media_id"],
+                    int(r["is_send"] or 0), str(r["sender_id"] or ""), str(r["sender_name"] or ""),
+                )
                 conn.execute(
                     """
                     UPDATE messages SET content = ?, voice_transcript = ?, tokens = ?,

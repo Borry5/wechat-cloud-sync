@@ -449,10 +449,12 @@ def run_sync(
         whisper_map = wechat_local.load_whisper_cache(exp_home) if include_vt else {}
         if include_vt and whisper_map:
             _log(f"已加载本地 Whisper 缓存：{len(whisper_map):,} 条语音转写")
-        my_wxid = wechat_local.detect_my_wxid(read_dir)
+        my_wxid = wechat_local.detect_my_wxid(read_dir, account_name=dec_dir.name)
         contacts = wechat_local.load_contacts(read_dir)
         allowed = filter_sessions(contacts, read_dir, cfg)
-        _log(f"联系人 {len(contacts):,} 个 · 符合范围规则会话上限 {len(allowed):,} 个")
+        _log(f"当前账号：{my_wxid} · 联系人 {len(contacts):,} 个 · 符合范围规则会话上限 {len(allowed):,} 个")
+        if my_wxid.startswith("wx_sync_snap_"):
+            _log("警告：未能识别本机微信账号 wxid，收发方向标记可能异常！", "warn")
 
         def _idx_cb(info: dict[str, Any]) -> None:
             tot_db = max(1, int(info["dbs_total"]))

@@ -153,6 +153,45 @@ class TestAssistantEndToEnd(unittest.TestCase):
         self.assertEqual(sc["count"], 1)
         self.assertEqual(sc["items"][0]["voice_transcript"], "我们去广州喝早茶吧")
         self.assertEqual(sc["items"][0]["voice_source"], "wechat_packed")
+        self.assertFalse(sc["items"][0]["is_send"])
+        self.assertEqual(sc["items"][0]["sender"], "Alice Remark")
+
+        # 5. Verify snapshot_before_read preserved owner is_send=True and sender="我"
+        req_msgs = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/mcp",
+            data=json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "chat_messages", "arguments": {"session_id": "wxid_alice", "order": "asc"}},
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.read_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_msgs, timeout=5) as resp:
+            msgs_p = json.loads(resp.read().decode("utf-8"))
+        items = msgs_p["result"]["structuredContent"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0]["is_send"])
+        self.assertEqual(items[0]["sender"], "我")
+        self.assertFalse(items[1]["is_send"])
+        self.assertEqual(items[1]["sender"], "Alice Remark")
+
+        req_st = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/mcp",
+            data=json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "chat_stats", "arguments": {"session_id": "wxid_alice"}},
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.read_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_st, timeout=5) as resp:
+            st_p = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(st_p["result"]["structuredContent"]["me_count"], 1)
+        self.assertEqual(st_p["result"]["structuredContent"]["other_count"], 1)
 
     def test_job_manager_progress_and_cancel(self) -> None:
         mgr = jobs.JobManager()
@@ -232,6 +271,8 @@ class TestAssistantEndToEnd(unittest.TestCase):
         self.assertEqual(snap["result"]["inserted"], 2)
         self.assertEqual(snap["metrics"]["chosen_mode"], "archive")
         self.assertEqual(snap["metrics"]["chunks_done"], 1)
+        ov = self.state.conn.execute("SELECT me_count, msg_count FROM sessions WHERE session_id='wxid_alice'").fetchone()
+        self.assertEqual((ov["msg_count"], ov["me_count"]), (2, 1))
 
     def test_stt_hallucination_filter_and_global_cache(self) -> None:
         import voice_stt

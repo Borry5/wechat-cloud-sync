@@ -60,25 +60,28 @@ def find_decrypted_dir(cfg: dict[str, Any]) -> Path | None:
     return None
 
 
-def detect_my_wxid(dec_dir: Path) -> str:
-    """Infer owner wxid from account directory name validated against Name2Id."""
-    name = dec_dir.name
-    for db_p in sorted((dec_dir / "message").glob("message_*.db")):
-        if db_p.name.startswith("._"):
-            continue
-        conn = _open_ro(db_p)
-        try:
-            cols = [r[1] for r in conn.execute("PRAGMA table_info(Name2Id)")]
-            col = "user_name" if "user_name" in cols else ("name" if "name" in cols else "")
-            if not col:
+def detect_my_wxid(dec_dir: Path, account_name: str = "") -> str:
+    """Infer owner wxid from account directory name (or explicit account_name) validated against Name2Id."""
+    name = (account_name or dec_dir.name).strip()
+    msg_dir = dec_dir / "message"
+    if msg_dir.is_dir():
+        for db_p in sorted(
+            p for p in msg_dir.glob("message_*.db")
+            if not p.name.startswith("._") and re.match(r"^message_\d+\.db$", p.name)
+        ):
+            conn = _open_ro(db_p)
+            try:
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(Name2Id)")]
+                col = "user_name" if "user_name" in cols else ("name" if "name" in cols else "")
+                if not col:
+                    continue
+                for (u,) in conn.execute(f"SELECT {col} FROM Name2Id"):
+                    if u and (name == u or name.startswith(u + "_")):
+                        return str(u)
+            except sqlite3.Error:
                 continue
-            for (u,) in conn.execute(f"SELECT {col} FROM Name2Id"):
-                if u and (name == u or name.startswith(u + "_")):
-                    return str(u)
-        except sqlite3.Error:
-            continue
-        finally:
-            conn.close()
+            finally:
+                conn.close()
     # Fallback strip trailing _XXXX suffix
     return re.sub(r"_[0-9a-zA-Z]{4}$", "", name)
 
