@@ -90,6 +90,7 @@ def default_config() -> dict[str, Any]:
             "custom_decrypt_cmd": "",  # optional external tool template e.g. "pywxdump ..."
             "whisper_cli": "",         # auto-detected on PATH / Homebrew
             "whisper_model": str(exp_home / "models" / "ggml-small.bin"),
+            "stt_engine": "sensevoice",  # sensevoice (fast multi-worker sherpa-onnx) | whisper
             "auto_stt_on_sync": False, # Whisper STT can be heavy; toggleable
             "snapshot_before_read": True,  # Anti-ban: copy DB files read-only before reading
             "skill_dir": str(Path.home() / ".gemini/config/skills/wechat-chat-export"),

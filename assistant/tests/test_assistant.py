@@ -238,7 +238,15 @@ class TestAssistantEndToEnd(unittest.TestCase):
 
         self.assertEqual(voice_stt.clean_whisper_text("(字幕製作:三馬兄)"), "")
         self.assertEqual(voice_stt.clean_whisper_text("请不吝点赞订阅"), "")
+        self.assertEqual(voice_stt.clean_whisper_text("."), "")
+        self.assertEqual(voice_stt.clean_whisper_text("。"), "")
         self.assertEqual(voice_stt.clean_whisper_text("  明天下午三点见  "), "明天下午三点见")
+
+        st = voice_stt.stt_status(self.cfg)
+        self.assertIn("sensevoice_ready", st)
+        self.assertIn("sherpa_available", st)
+        self.assertIn("pilk_available", st)
+        self.assertEqual(st["engine"], "sensevoice")
 
         cp = voice_stt.stt_cache_path()
         cp.parent.mkdir(parents=True, exist_ok=True)

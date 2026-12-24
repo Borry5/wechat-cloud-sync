@@ -264,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let expHome = ProcessInfo.processInfo.environment["WECHAT_EXPORT_HOME"], !expHome.isEmpty {
             candidates.append("\(expHome)/.venv/bin/python")
         }
+        candidates.append("\(home)/.local/share/wechat-cloud-sync/.venv/bin/python")
         if let vols = try? fm.contentsOfDirectory(atPath: "/Volumes") {
             for v in vols.sorted() {
                 if v.hasPrefix(".") { continue }
@@ -271,7 +272,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 candidates.append("/Volumes/\(v)/WeChatExport/.venv/bin/python")
             }
         }
-        candidates.append("\(home)/.local/share/wechat-cloud-sync/.venv/bin/python")
         candidates.append("\(home)/WeChatExport/.venv/bin/python")
         candidates.append(contentsOf: [
             "/opt/homebrew/bin/python3",

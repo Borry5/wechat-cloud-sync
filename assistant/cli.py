@@ -45,9 +45,10 @@ def main() -> int:
     p_sync.add_argument("--only-private", action="store_true")
     p_sync.add_argument("--only-groups", action="store_true")
 
-    p_stt = sub.add_parser("stt-sync", help="Offline Whisper voice-to-text from media_*.db, uploading ONLY transcripts (no audio)")
+    p_stt = sub.add_parser("stt-sync", help="Offline SenseVoice/Whisper voice-to-text from media_*.db, uploading ONLY transcripts (no audio)")
+    p_stt.add_argument("--engine", choices=["sensevoice", "whisper"], default="", help="Override STT engine (default from config: sensevoice)")
     p_stt.add_argument("--order", default="private,group", help="Comma order: private,group")
-    p_stt.add_argument("--batch-size", type=int, default=48)
+    p_stt.add_argument("--batch-size", type=int, default=64)
     p_stt.add_argument("--upload-every", type=int, default=400)
     p_stt.add_argument("--limit", type=int, default=0)
     p_stt.add_argument("--no-push", action="store_true")
@@ -108,6 +109,7 @@ def main() -> int:
         res = voice_stt.transcribe_from_media_dbs(
             cfg,
             kinds=kinds,
+            engine=args.engine,
             batch_size=args.batch_size,
             limit=args.limit,
             push_to_cloud=not args.no_push,

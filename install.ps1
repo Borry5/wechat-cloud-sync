@@ -34,7 +34,7 @@ if (Test-Path "$InstallDir\.git") {
     }
 }
 
-Write-Host "==> [3/4] Setting up Python virtual environment (zstandard + jieba + pilk)..."
+Write-Host "==> [3/4] Setting up Python virtual environment (zstandard + jieba + pilk + sherpa-onnx)..."
 $VenvDir = "$InstallDir\.venv"
 $VenvPy = "$VenvDir\Scripts\python.exe"
 if (-not (Test-Path $VenvPy)) {
@@ -42,7 +42,7 @@ if (-not (Test-Path $VenvPy)) {
 }
 try {
     & $VenvPy -m pip install --upgrade pip | Out-Null
-    & $VenvPy -m pip install zstandard jieba pilk
+    & $VenvPy -m pip install zstandard jieba pilk sherpa-onnx
 } catch {
     Write-Warning "Optional pip install failed; assistant will auto-retry when needed."
 }

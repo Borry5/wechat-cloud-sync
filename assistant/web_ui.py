@@ -48,25 +48,52 @@ HTML_PAGE = r"""<!DOCTYPE html>
     -webkit-font-smoothing: antialiased;
     overflow-x: hidden;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 18px 22px 44px; }
+  .wrap { max-width: 1020px; margin: 0 auto; padding: 18px 24px 42px; }
   header {
     display: flex; justify-content: space-between; align-items: center;
-    flex-wrap: wrap; gap: 12px; margin-bottom: 14px;
+    flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
     user-select: none; -webkit-user-select: none;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand { display: flex; align-items: center; gap: 9px; }
   .brand-icon {
-    width: 30px; height: 30px; border-radius: 9px;
+    width: 28px; height: 28px; border-radius: 8px;
     background: linear-gradient(135deg, #0ea5e9, #10b981);
     display: flex; align-items: center; justify-content: center;
-    font-size: 16px; box-shadow: 0 4px 14px rgba(14,165,233,.28);
+    font-size: 15px; box-shadow: 0 3px 12px rgba(14,165,233,.25);
   }
-  h1 { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -.01em; }
+  h1 { font-size: 17px; font-weight: 700; margin: 0; letter-spacing: -.01em; }
   .badge {
-    font-size: 11px; padding: 2px 9px; border-radius: 999px;
-    background: rgba(52,211,153,.12); color: var(--ok);
-    border: 1px solid rgba(52,211,153,.28); font-weight: 600;
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(52,211,153,.11); color: var(--ok);
+    border: 1px solid rgba(52,211,153,.24); font-weight: 600;
   }
+  .dep-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 4px; }
+  .dep-pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--card3); color: var(--muted);
+  }
+  .dep-pill.ok { color: #6ee7b7; border-color: rgba(52,211,153,.32); background: rgba(16,185,129,.08); }
+  .dep-pill.miss { color: #fde68a; border-color: rgba(251,191,36,.32); background: rgba(251,191,36,.08); }
+  details.fold {
+    margin-top: 10px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--card3); padding: 8px 12px;
+  }
+  details.fold > summary {
+    cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 600;
+    user-select: none; -webkit-user-select: none; list-style: none;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary::after { content: "展开 ▾"; font-size: 11px; color: var(--dim); font-weight: 500; }
+  details.fold[open] > summary::after { content: "收起 ▴"; }
+  details.fold[open] > summary { margin-bottom: 8px; }
+  details.danger-fold { border-color: rgba(244,63,94,.28); background: rgba(244,63,94,.04); }
+  .stat-line {
+    display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+    padding-top: 2px;
+  }
+  .stat-line strong { color: #e2e8f0; font-weight: 600; }
   .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .live-pill {
     display: none; align-items: center; gap: 7px;
@@ -291,82 +318,65 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="brand-icon">🛰</div>
       <h1>微信云同步助手</h1>
-      <span class="badge">反封号 · 仅离线只读快照</span>
+      <span class="badge">离线只读</span>
     </div>
     <div class="header-right">
       <div id="live-pill" class="live-pill" onclick="switchTab('overview')" title="点击查看任务详情">
         <span class="dot pulse" id="live-dot"></span>
         <span id="live-pill-txt">同步中</span>
       </div>
-      <div class="note">配置保存于本地 ~/.wechat-cloud-sync/config.json（0600）</div>
+      <div class="note">配置存本机 0600</div>
     </div>
   </header>
 
   <div class="tabs">
-    <button class="tab active" data-t="overview">总览与同步</button>
-    <button class="tab" data-t="ai">AI 授权接入</button>
-    <button class="tab" data-t="scope">范围与媒体</button>
-    <button class="tab" data-t="redact">脱敏控制</button>
-    <button class="tab" data-t="server">服务器远程控制</button>
-    <button class="tab" data-t="decrypt">解密 · 语音 · 提醒</button>
-    <button class="tab" data-t="adv">高级设置</button>
+    <button class="tab active" data-t="overview">同步</button>
+    <button class="tab" data-t="ai">AI 接入</button>
+    <button class="tab" data-t="scope">范围与脱敏</button>
+    <button class="tab" data-t="decrypt">解密与语音</button>
+    <button class="tab" data-t="adv">设置与云端</button>
   </div>
 
-  <!-- 1. 总览与同步 -->
+  <!-- 1. 同步（极简主视图） -->
   <div id="p-overview" class="panel active">
     <div class="kpis">
       <div class="kpi"><div class="v" id="k-dec">-</div><div class="l">本地解密库</div><div class="sub" id="k-dec-sub">-</div></div>
       <div class="kpi"><div class="v" id="k-srv">-</div><div class="l">云端连通性</div><div class="sub" id="k-srv-sub">-</div></div>
-      <div class="kpi"><div class="v" id="k-msg">-</div><div class="l">云端消息总量</div><div class="sub" id="k-msg-sub">-</div></div>
-      <div class="kpi"><div class="v" id="k-disk">-</div><div class="l">服务器可用磁盘</div><div class="sub" id="k-last-sub">上次同步：-</div></div>
+      <div class="kpi"><div class="v" id="k-msg">-</div><div class="l">云端消息</div><div class="sub" id="k-msg-sub">-</div></div>
+      <div class="kpi"><div class="v" id="k-disk">-</div><div class="l">云端剩余空间</div><div class="sub" id="k-last-sub">上次同步：-</div></div>
     </div>
 
     <div class="card">
-      <div class="prog-head">
-        <div>
-          <div class="prog-title-row">
-            <span class="prog-title" id="prog-title">标准同步流程（零注入 · 不触碰运行中的微信）</span>
-            <span class="status-tag" id="prog-badge">空闲</span>
-          </div>
-          <div class="note" style="margin-top:3px">只读快照 → 统计会话与总量 → 增量抽取 → 本地高危脱敏 & 预分词 → 批量 HTTPS 推送至独立 <code>wechat-mcp</code></div>
+      <div class="prog-head" style="margin-bottom:12px">
+        <div class="prog-title-row">
+          <span class="prog-title" id="prog-title">准备就绪</span>
+          <span class="status-tag" id="prog-badge">空闲</span>
         </div>
         <div class="elapsed" id="prog-elapsed">耗时 00:00</div>
       </div>
 
       <div class="btns" style="margin-top:0;margin-bottom:14px">
-        <button class="btn" id="btn-dry" onclick="runSync(true, false)">🔍 预览脱敏 (Dry-Run)</button>
-        <button class="btn pri" id="btn-sync" onclick="runSync(false, false)">🚀 立即增量同步</button>
-        <button class="btn" id="btn-full" onclick="runSync(false, true)">♻️ 全量重扫校验</button>
-        <button class="btn ok" id="btn-stt" onclick="runSttSync()" title="仅读取本地 media_*.db 解码转写为文字后回传，绝不上传任何音频文件">🎙 语音全转文字(仅传字)</button>
-        <select id="quick-scope" title="同步范围快捷切换" onchange="applyQuickScope()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
+        <button class="btn" id="btn-dry" onclick="runSync(true, false)">预览脱敏</button>
+        <button class="btn pri" id="btn-sync" onclick="runSync(false, false)">同步文字</button>
+        <button class="btn ok" id="btn-stt" onclick="runSttSync()" title="仅读取本地 media_*.db 转写为文字并回传，绝不上传任何音频文件">语音转文字（仅传字）</button>
+        <select id="quick-scope" title="同步范围" onchange="applyQuickScope()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
           <option value="both">私聊 + 群聊</option>
           <option value="private">仅私聊</option>
           <option value="group">仅群聊</option>
         </select>
         <select id="quick-sync-mode" title="传输策略" onchange="syncQuickMode()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
-          <option value="auto">🧠 自动决策（推荐）</option>
-          <option value="archive">📦 强制压缩打包上传</option>
-          <option value="stream">🔄 强制流式直传</option>
+          <option value="auto">自动决策</option>
+          <option value="archive">压缩打包</option>
+          <option value="stream">流式直传</option>
         </select>
-        <button class="btn danger hide" id="btn-cancel" onclick="cancelJob()">⏹ 安全停止</button>
-        <button class="btn" id="btn-refresh" onclick="refreshStatus()">↻ 刷新状态</button>
-      </div>
-      <div id="decision-badge" class="note hide" style="margin:-6px 0 10px;padding:6px 10px;border-radius:8px;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.28);color:#bae6fd;font-variant-numeric:tabular-nums"></div>
-
-      <!-- 6-step visual stepper -->
-      <div class="stepper" id="stepper">
-        <div class="step" data-k="prepare"><div class="s-top"><span class="s-ico">1</span><span>准备校验</span></div><div class="s-sub">等待开始</div></div>
-        <div class="step" data-k="snapshot"><div class="s-top"><span class="s-ico">2</span><span>只读快照</span></div><div class="s-sub">隔离读取</div></div>
-        <div class="step" data-k="index"><div class="s-top"><span class="s-ico">3</span><span>统计会话</span></div><div class="s-sub">估算总量</div></div>
-        <div class="step" data-k="process"><div class="s-top"><span class="s-ico">4</span><span>脱敏上传</span></div><div class="s-sub">批量推送</div></div>
-        <div class="step" data-k="media"><div class="s-top"><span class="s-ico">5</span><span>媒体对象</span></div><div class="s-sub">默认关闭</div></div>
-        <div class="step" data-k="save"><div class="s-top"><span class="s-ico">6</span><span>保存汇总</span></div><div class="s-sub">更新游标</div></div>
+        <button class="btn danger hide" id="btn-cancel" onclick="cancelJob()">⏹ 停止</button>
+        <button class="btn" id="btn-refresh" onclick="refreshStatus()" title="刷新状态">↻</button>
       </div>
 
-      <!-- Primary progress bar -->
-      <div class="bar-block">
+      <!-- 主进度条 -->
+      <div class="bar-block" style="margin-bottom:8px">
         <div class="bar-meta">
-          <span class="bar-label" id="main-bar-label">就绪：点击「预览脱敏」先检查命中情况，或直接「立即增量同步」</span>
+          <span class="bar-label" id="main-bar-label">点击「同步文字」增量推送，或「语音转文字（仅传字）」使用 SenseVoice 高速转写</span>
           <span class="bar-pct" id="main-bar-pct">0.0%</span>
         </div>
         <div class="bar-track">
@@ -374,61 +384,51 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Sub-task progress bar -->
-      <div class="bar-block">
-        <div class="bar-meta">
-          <span class="bar-label" id="sub-bar-label" style="font-size:11.5px;color:var(--muted);font-weight:500">当前子项：-</span>
-          <span class="bar-pct" id="sub-bar-pct" style="font-size:11.5px;color:var(--muted)">-</span>
-        </div>
-        <div class="bar-track sub">
-          <div class="bar-fill sub" id="sub-bar-fill"></div>
-        </div>
+      <!-- 单行状态与精简统计 -->
+      <div id="detail-banner" class="note" style="margin:6px 0 8px;color:#cbd5e1">
+        <span id="detail-text">空闲 · 全程零注入、仅只读快照读取，语音任务绝不上传音频文件。</span>
       </div>
-
-      <!-- Live human-readable detail -->
-      <div class="detail-banner" id="detail-banner">
-        <span id="detail-text">等待操作。同步期间会实时显示当前数据库分片、会话名、写入/更新/跳过统计、脱敏命中与预计剩余时间。</span>
+      <div class="stat-line">
+        <span>已处理 <strong id="m-msgs">0 / -</strong></span>
+        <span>写入/更新/跳过 <strong id="m-write">0 / 0 / 0</strong></span>
+        <span>速率 <strong id="m-rate">-</strong></span>
+        <span>剩余 <strong id="m-eta">-</strong></span>
+        <span>转写/脱敏 <strong id="m-vt-red">0 / 0</strong></span>
+        <span>批次/异常 <strong id="m-batch">0 / 0</strong></span>
       </div>
+      <div id="decision-badge" class="note hide" style="margin-top:8px;color:#7dd3fc;font-variant-numeric:tabular-nums"></div>
+      <div class="chips hide" id="red-chips" style="margin-top:8px;margin-bottom:0"></div>
 
-      <!-- 6 telemetry tiles -->
-      <div class="metrics-grid">
-        <div class="m-tile"><div class="mv" id="m-msgs">0 / -</div><div class="ml">已扫描 / 总量</div></div>
-        <div class="m-tile"><div class="mv" id="m-write">0 / 0 / 0</div><div class="ml">写入 / 更新 / 跳过</div></div>
-        <div class="m-tile"><div class="mv" id="m-rate">-</div><div class="ml">处理速率</div></div>
-        <div class="m-tile"><div class="mv" id="m-eta">-</div><div class="ml">预计剩余 (ETA)</div></div>
-        <div class="m-tile"><div class="mv" id="m-vt-red">0 / 0</div><div class="ml">语音转写 / 脱敏命中</div></div>
-        <div class="m-tile"><div class="mv" id="m-batch">0 / 0</div><div class="ml">上传批次 / 异常</div></div>
-      </div>
-
-      <!-- Redaction breakdown chips -->
-      <div class="chips hide" id="red-chips"></div>
-
-      <!-- Real-time execution log -->
-      <div class="log-toolbar">
-        <span style="font-size:12px;color:var(--muted);font-weight:600">实时执行日志</span>
-        <div class="log-toolbar-right">
-          <label class="chk" style="margin:0;font-size:11.5px;color:var(--muted)"><input type="checkbox" id="log-auto" checked> 自动滚动</label>
+      <!-- 折叠：执行日志与更多操作 -->
+      <details class="fold" id="fold-logs">
+        <summary><span>实时日志与进阶操作</span></summary>
+        <div class="btns" style="margin:0 0 8px">
+          <button class="btn sm" id="btn-full" onclick="runSync(false, true)">♻️ 全量重扫校验</button>
+          <label class="chk" style="margin:0 0 0 6px;font-size:11.5px;color:var(--muted)"><input type="checkbox" id="log-auto" checked> 自动滚动</label>
           <button class="btn sm" onclick="copyLogs()">复制日志</button>
-          <button class="btn sm" onclick="clearLogView()">清空视图</button>
+          <button class="btn sm" onclick="clearLogView()">清空</button>
           <button class="btn sm" onclick="toggleRawJson()">原始 JSON</button>
         </div>
-      </div>
-      <div class="log-box" id="log-box">
-        <div class="log-ln"><span class="log-ts">--:--:--</span><span class="log-msg info">控制台已就绪，等待任务启动…</span></div>
-      </div>
-      <pre id="raw-json" class="hide" style="margin-top:10px">{}</pre>
+        <div class="log-box" id="log-box">
+          <div class="log-ln"><span class="log-ts">--:--:--</span><span class="log-msg info">控制台已就绪，等待任务启动…</span></div>
+        </div>
+        <pre id="raw-json" class="hide" style="margin-top:8px">{}</pre>
+      </details>
 
-      <!-- Structured summary panels -->
-      <div class="summary-grid hide" id="summary-grid">
-        <div class="mini-card">
-          <h3>本次涉及消息最多的会话 (Top 10)</h3>
-          <div id="top-sessions"></div>
+      <!-- 折叠：汇总 Top 会话与脱敏抽样 -->
+      <details class="fold hide" id="summary-fold">
+        <summary><span>会话统计 (Top 10) 与脱敏抽样</span></summary>
+        <div class="summary-grid" id="summary-grid" style="margin-top:2px">
+          <div class="mini-card">
+            <h3>消息最多的会话 (Top 10)</h3>
+            <div id="top-sessions"></div>
+          </div>
+          <div class="mini-card">
+            <h3>脱敏前后抽样（仅本地）</h3>
+            <div id="red-samples" style="max-height:220px;overflow:auto"></div>
+          </div>
         </div>
-        <div class="mini-card">
-          <h3>脱敏前后抽样对比（仅本地预览）</h3>
-          <div id="red-samples" style="max-height:220px;overflow:auto"></div>
-        </div>
-      </div>
+      </details>
     </div>
   </div>
 
@@ -518,201 +518,209 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- 2. 范围与媒体 -->
+  <!-- 3. 范围与脱敏 -->
   <div id="p-scope" class="panel">
     <div class="grid">
       <div class="card">
-        <h2>同步范围控制</h2>
-        <label class="chk"><input type="checkbox" id="s-priv"> 包含私聊</label>
-        <label class="chk"><input type="checkbox" id="s-grp"> 包含群聊</label>
-        <label class="chk"><input type="checkbox" id="s-off"> 包含公众号</label>
-        <label class="chk"><input type="checkbox" id="s-sys"> 包含系统会话</label>
-        <label class="chk"><input type="checkbox" id="s-vt"> 包含语音转文字（微信内置 + Whisper 缓存）</label>
+        <h2>同步范围</h2>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px">
+          <label class="chk"><input type="checkbox" id="s-priv"> 私聊</label>
+          <label class="chk"><input type="checkbox" id="s-grp"> 群聊</label>
+          <label class="chk"><input type="checkbox" id="s-off"> 公众号</label>
+          <label class="chk"><input type="checkbox" id="s-sys"> 系统会话</label>
+        </div>
+        <label class="chk"><input type="checkbox" id="s-vt"> 包含语音转文字（微信内置 + 本地转写缓存）</label>
         <label>起始日期（留空为全量历史）</label>
         <input type="date" id="s-from" />
-        <label>白名单（每行一个 wxid 或备注关键词；留空表示匹配上述类型的全部会话）</label>
-        <textarea id="s-wl" placeholder="例：wxid_xxx 或 老爸"></textarea>
-        <label>黑名单（每行一个关键词，优先级高于白名单）</label>
-        <textarea id="s-bl"></textarea>
-      </div>
-      <div class="card">
-        <h2>媒体对象同步（默认关闭，防服务器爆盘）</h2>
-        <label class="chk"><input type="checkbox" id="m-en"> 启用可选媒体对象上传</label>
-        <label class="chk"><input type="checkbox" id="m-img"> 图片 (.jpg/.png/.webp)</label>
-        <label class="chk"><input type="checkbox" id="m-file"> 文档 (.pdf/.docx/.xlsx/.txt)</label>
-        <label class="chk"><input type="checkbox" id="m-arc"> 压缩包 (.zip/.7z/.tar.gz)</label>
-        <label class="chk"><input type="checkbox" id="m-vid"> 视频 (.mp4/.mov)</label>
-        <label class="chk"><input type="checkbox" id="m-aud"> 音频 (.wav/.mp3/.m4a)</label>
-        <label>单文件上限 (MB)</label>
-        <input type="number" id="m-max" min="1" max="100" />
-        <label>本机单次上传配额上限 (MB)</label>
-        <input type="number" id="m-quota" min="10" max="10240" />
-      </div>
-    </div>
-    <button class="btn ok" onclick="saveCfg()">💾 保存范围与媒体配置</button>
-  </div>
+        <label>白名单（每行一个 wxid 或关键词）</label>
+        <textarea id="s-wl" style="min-height:54px" placeholder="留空表示匹配上述类型的全部会话"></textarea>
+        <label>黑名单（优先级高于白名单）</label>
+        <textarea id="s-bl" style="min-height:54px"></textarea>
 
-  <!-- 3. 脱敏控制 -->
-  <div id="p-redact" class="panel">
-    <div class="grid">
+        <details class="fold">
+          <summary><span>媒体对象同步（默认关闭）</span></summary>
+          <label class="chk"><input type="checkbox" id="m-en"> 启用可选媒体对象上传（防爆盘建议保持关闭）</label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:2px 10px">
+            <label class="chk"><input type="checkbox" id="m-img"> 图片</label>
+            <label class="chk"><input type="checkbox" id="m-file"> 文档</label>
+            <label class="chk"><input type="checkbox" id="m-arc"> 压缩包</label>
+            <label class="chk"><input type="checkbox" id="m-vid"> 视频</label>
+            <label class="chk"><input type="checkbox" id="m-aud"> 音频</label>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div><label>单文件上限 (MB)</label><input type="number" id="m-max" min="1" max="100" /></div>
+            <div><label>单次配额 (MB)</label><input type="number" id="m-quota" min="10" max="10240" /></div>
+          </div>
+        </details>
+      </div>
+
       <div class="card">
-        <h2>脱敏档位与粒度开关</h2>
+        <h2>脱敏控制</h2>
+        <label class="chk"><input type="checkbox" id="r-en"> 启用脱敏引擎</label>
         <label>预设档位</label>
         <select id="r-level">
-          <option value="high_risk">high_risk（推荐：保留联系人名，脱敏手机/身份证/银行卡/邮箱/密码/地址/URL参数）</option>
+          <option value="high_risk">high_risk（推荐：脱敏手机/身份证/银行卡/邮箱/密码/地址）</option>
           <option value="credentials_only">credentials_only（仅身份证/银行卡/密码密钥/URL参数）</option>
-          <option value="strict_with_pseudonyms">strict_with_pseudonyms（全部高危 + IP + 联系人伪名映射）</option>
-          <option value="none">none（不脱敏，仅用于完全私密自用）</option>
+          <option value="strict_with_pseudonyms">strict_with_pseudonyms（全部高危 + IP + 伪名）</option>
+          <option value="none">none（不脱敏，仅私密自用）</option>
         </select>
-        <label class="chk"><input type="checkbox" id="r-en"> 启用脱敏引擎</label>
-        <label class="chk"><input type="checkbox" id="r-phone"> 手机号</label>
-        <label class="chk"><input type="checkbox" id="r-id"> 身份证号</label>
-        <label class="chk"><input type="checkbox" id="r-bank"> 银行卡号（Luhn 校验）</label>
-        <label class="chk"><input type="checkbox" id="r-email"> 邮箱地址</label>
-        <label class="chk"><input type="checkbox" id="r-sec"> 密码 / 私钥 / API Key / JWT / 验证码</label>
-        <label class="chk"><input type="checkbox" id="r-url"> URL 敏感查询参数</label>
-        <label class="chk"><input type="checkbox" id="r-addr"> 详细门牌地址</label>
-        <label class="chk"><input type="checkbox" id="r-ip"> IPv4 地址</label>
-        <label class="chk"><input type="checkbox" id="r-pseudo"> 联系人伪名映射（wxid/备注 → P0001）</label>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:2px 8px;margin-top:4px">
+          <label class="chk"><input type="checkbox" id="r-phone"> 手机号</label>
+          <label class="chk"><input type="checkbox" id="r-id"> 身份证</label>
+          <label class="chk"><input type="checkbox" id="r-bank"> 银行卡</label>
+          <label class="chk"><input type="checkbox" id="r-email"> 邮箱</label>
+          <label class="chk"><input type="checkbox" id="r-sec"> 密码/Key</label>
+          <label class="chk"><input type="checkbox" id="r-url"> URL参数</label>
+          <label class="chk"><input type="checkbox" id="r-addr"> 门牌地址</label>
+          <label class="chk"><input type="checkbox" id="r-ip"> IPv4</label>
+          <label class="chk"><input type="checkbox" id="r-pseudo"> 伪名映射</label>
+        </div>
         <label>自定义敏感词（每行一个）</label>
-        <textarea id="r-custom"></textarea>
+        <textarea id="r-custom" style="min-height:48px"></textarea>
         <div class="btns">
-          <button class="btn ok" onclick="saveCfg()">💾 保存本地脱敏策略</button>
-          <button class="btn pri" onclick="pushServerRedaction(false)">⬆️ 同步策略到服务器</button>
-          <button class="btn danger" onclick="pushServerRedaction(true)">♻️ 对服务器存量重跑脱敏</button>
+          <button class="btn ok" onclick="saveCfg()">💾 保存范围与脱敏</button>
+          <button class="btn pri" onclick="pushServerRedaction(false)">同步策略到云端</button>
+          <button class="btn danger" onclick="pushServerRedaction(true)">云端存量重跑</button>
         </div>
-      </div>
-      <div class="card">
-        <h2>实时脱敏测试沙箱</h2>
-        <label>输入样例文本</label>
-        <textarea id="r-test-in">我的手机号13800138000，身份证11010519491231002X，密码：abc123456，链接 https://example.com/?token=secret999&a=1</textarea>
-        <div class="btns"><button class="btn" onclick="testRedact()">🧪 测试脱敏效果</button></div>
-        <label>输出预览</label>
-        <pre id="r-test-out"></pre>
+
+        <details class="fold">
+          <summary><span>脱敏测试沙箱</span></summary>
+          <textarea id="r-test-in" style="min-height:56px">我的手机号13800138000，身份证11010519491231002X，密码：abc123456，链接 https://example.com/?token=secret999&a=1</textarea>
+          <div class="btns"><button class="btn sm" onclick="testRedact()">🧪 测试脱敏效果</button></div>
+          <pre id="r-test-out" style="max-height:110px"></pre>
+        </details>
       </div>
     </div>
   </div>
 
-  <!-- 4. 服务器远程控制 -->
-  <div id="p-server" class="panel">
-    <div class="grid">
-      <div class="card">
-        <h2>云端数据删除控制</h2>
-        <label>按会话 ID 删除</label>
-        <input type="text" id="del-sid" placeholder="输入 session_id / wxid" />
-        <div class="btns"><button class="btn danger" onclick="delSession()">🗑 删除该会话</button></div>
-        <label>按日期区间删除</label>
-        <div style="display:flex;gap:8px"><input type="date" id="del-d0"><input type="date" id="del-d1"></div>
-        <div class="btns"><button class="btn danger" onclick="delRange()">🗑 删除该日期区间</button></div>
-        <div class="btns">
-          <button class="btn danger" onclick="delMedia()">🧹 清空服务器所有媒体</button>
-          <button class="btn danger" onclick="wipeAll()">💣 清空整个云端库</button>
-        </div>
-      </div>
-      <div class="card">
-        <h2>服务器媒体开关与 MCP 只读 Key 管理</h2>
-        <label class="chk"><input type="checkbox" id="srv-media-en"> 允许服务器接收媒体对象上传</label>
-        <label>服务器媒体总配额 (MB)</label>
-        <input type="number" id="srv-media-quota" min="10" max="20480" value="1024" />
-        <div class="btns"><button class="btn" onclick="saveSrvMedia()">更新服务器媒体设置</button></div>
-        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0">
-        <label>新建只读 MCP Key（哈希落库，明文仅显示一次）</label>
-        <div style="display:flex;gap:8px"><input type="text" id="new-key-label" placeholder="例：doubao-pc / claude"><button class="btn pri" onclick="createKey()">创建</button></div>
-        <pre id="key-out" style="margin-top:8px;max-height:140px">点击“刷新状态”查看 Key 列表</pre>
-      </div>
-    </div>
-    <div class="card">
-      <h2>服务器实时状态 JSON</h2>
-      <pre id="srv-json">等待刷新…</pre>
-    </div>
-  </div>
-
-  <!-- 5. 解密 · 语音 · 提醒 -->
+  <!-- 4. 解密与语音 -->
   <div id="p-decrypt" class="panel">
     <div class="grid">
       <div class="card">
-        <h2>微信本地数据库解密（参考 wechat-chat-export Skill）</h2>
+        <h2>本地数据库解密</h2>
         <label>WeChat 数据目录 (xwechat_files)</label>
         <input type="text" id="l-root" />
-        <label>WeChatExport 工具目录（含 SIWX / chatlog-keeper / models）</label>
-        <input type="text" id="l-home" />
-        <label>已解密目录 decrypted/&lt;account&gt;（留空则自动探测）</label>
+        <label>已解密目录 decrypted/&lt;account&gt;（留空自动探测）</label>
         <input type="text" id="l-dec" />
-        <label>账号目录名（可选）</label>
-        <input type="text" id="l-acc" />
-        <label>手动主密钥 Hex（可选，64 位）</label>
-        <input type="password" id="l-key" placeholder="留空表示自动读取缓存密钥" />
-        <label>外部自定义解密命令（可选，支持 PyWxDump/chatlog）</label>
-        <input type="text" id="l-cmd" placeholder="留空则使用 wechat-chat-export 管线" />
         <div class="btns">
-          <button class="btn ok" onclick="saveCfg()">💾 保存路径</button>
-          <button class="btn" id="btn-dec" onclick="runDecrypt(false)">🔓 用缓存密钥解密刷新</button>
-          <button class="btn pri" id="btn-dec-cap" onclick="runDecrypt(true)">🔑 提取密钥并解密（需退出微信）</button>
+          <button class="btn ok" onclick="saveCfg()">保存路径</button>
+          <button class="btn" id="btn-dec" onclick="runDecrypt(false)">缓存密钥解密</button>
+          <button class="btn pri" id="btn-dec-cap" onclick="runDecrypt(true)">提取密钥并解密</button>
         </div>
+        <details class="fold">
+          <summary><span>高级解密参数（工具目录 / 手动密钥）</span></summary>
+          <label>WeChatExport 工具目录</label>
+          <input type="text" id="l-home" />
+          <label>账号目录名（可选）</label>
+          <input type="text" id="l-acc" />
+          <label>手动主密钥 Hex（可选，64 位）</label>
+          <input type="password" id="l-key" placeholder="留空表示自动读取缓存密钥" />
+          <label>外部自定义解密命令（可选）</label>
+          <input type="text" id="l-cmd" placeholder="留空使用内置管线" />
+        </details>
         <div id="dec-prog" class="hide" style="margin-top:10px">
           <div class="bar-meta"><span class="bar-label" id="dec-prog-lbl">正在执行解密…</span><span class="bar-pct" id="dec-prog-elapsed">00:00</span></div>
           <div class="bar-track sub"><div class="bar-fill running indet"></div></div>
         </div>
-        <pre id="dec-out" style="margin-top:10px;max-height:200px">默认同步不触碰微信进程；仅手动点击上方按钮才会调用解密。</pre>
+        <pre id="dec-out" style="margin-top:10px;max-height:150px">默认同步不触碰微信进程；仅手动点击按钮才执行解密。</pre>
       </div>
+
       <div class="card">
-        <h2>Whisper 离线语音转文字 & 每日询问提醒</h2>
-        <label>whisper-cli 路径（留空自动查找 PATH / Homebrew）</label>
-        <input type="text" id="l-wcli" />
-        <label>ggml-small.bin 模型路径</label>
-        <input type="text" id="l-wmodel" />
-        <label>每日询问时间（HH:MM，仅弹窗询问，绝不静默同步）</label>
+        <h2>离线语音转文字 & 每日提醒</h2>
+        <label>语音识别引擎（全程本地运行，仅上传文字）</label>
+        <select id="l-stt-engine">
+          <option value="sensevoice">SenseVoice Small INT8 并行（推荐 · M4 约 64x 实时，带标点）</option>
+          <option value="whisper">Whisper small (whisper.cpp 备选)</option>
+        </select>
+        <div class="dep-row" id="stt-dep-pills">
+          <span class="dep-pill">依赖检测中…</span>
+        </div>
+        <details class="fold">
+          <summary><span>Whisper 路径与缓存详情</span></summary>
+          <label>whisper-cli 路径（留空自动查找）</label>
+          <input type="text" id="l-wcli" />
+          <label>ggml-small.bin 模型路径</label>
+          <input type="text" id="l-wmodel" />
+          <pre id="sch-out" style="margin-top:8px;max-height:150px">等待检测…</pre>
+        </details>
+        <label style="margin-top:12px">每日弹窗询问时间（绝不静默同步）</label>
         <input type="time" id="sch-time" value="21:30" />
         <div class="btns">
-          <button class="btn ok" onclick="saveCfg()">💾 保存</button>
-          <button class="btn pri" onclick="installSched()">⏰ 安装每日提醒</button>
-          <button class="btn danger" onclick="removeSched()">取消每日提醒</button>
+          <button class="btn ok" onclick="saveCfg()">保存设置</button>
+          <button class="btn pri" onclick="installSched()">安装每日提醒</button>
+          <button class="btn danger" onclick="removeSched()">取消提醒</button>
         </div>
-        <pre id="sch-out" style="margin-top:10px">等待检测…</pre>
       </div>
     </div>
   </div>
 
-  <!-- 6. 高级设置 -->
+  <!-- 5. 设置与云端 -->
   <div id="p-adv" class="panel">
-    <div class="card">
-      <h2>服务器地址、认证与传输调优</h2>
-      <div class="grid">
-        <div>
-          <label>服务器 Base URL（域名或自定义 IP:端口）</label>
-          <input type="text" id="a-url" placeholder="https://your-domain.example/wx-mcp" />
-          <label>管理员 / 写入 Key (sk-wx-a-...，留空保留已存密钥)</label>
-          <input type="password" id="a-key" placeholder="sk-wx-a-..." />
-          <div class="note" id="a-key-hint"></div>
-          <label>通信密钥 X-Comm-Key (wx_comm_...，可选，留空保留已存密钥)</label>
-          <input type="password" id="a-comm-key" placeholder="仅当服务端开启通信密钥强制校验时必填" />
-          <div class="note" id="a-comm-hint"></div>
-          <label class="chk"><input type="checkbox" id="a-tls"> 校验证书 TLS（自签 IP 调试时可临时关闭）</label>
-          <label class="chk"><input type="checkbox" id="a-sred"> 上传时允许服务器再次按策略兜底脱敏</label>
-        </div>
-        <div>
-          <label>批大小 (50–500)</label>
-          <input type="number" id="a-batch" min="50" max="500" />
-          <label>批次节流间隔 (ms)</label>
-          <input type="number" id="a-throttle" min="0" max="5000" />
-          <label>超时时间 (秒)</label>
-          <input type="number" id="a-timeout" min="5" max="180" />
-          <label>传输模式（自动决策按待同步条数切换压缩打包 / 流式）</label>
+    <div class="grid">
+      <div class="card">
+        <h2>服务器与传输</h2>
+        <label>服务器 Base URL</label>
+        <input type="text" id="a-url" placeholder="https://your-domain.example/wx-mcp" />
+        <label>管理员 Key (sk-wx-a-...，留空保留已存密钥)</label>
+        <input type="password" id="a-key" placeholder="sk-wx-a-..." />
+        <div class="note" id="a-key-hint"></div>
+        <label>通信密钥 X-Comm-Key (可选，留空保留已存密钥)</label>
+        <input type="password" id="a-comm-key" placeholder="服务端开启强制校验时必填" />
+        <div class="note" id="a-comm-hint"></div>
+        <label class="chk"><input type="checkbox" id="a-tls"> 校验证书 TLS</label>
+        <label class="chk"><input type="checkbox" id="a-sred"> 允许服务器兜底脱敏</label>
+        <label class="chk"><input type="checkbox" id="a-snap"> 读取前复制只读快照（推荐）</label>
+        <details class="fold">
+          <summary><span>批次与打包阈值调优</span></summary>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+            <div><label>批大小</label><input type="number" id="a-batch" min="50" max="500" /></div>
+            <div><label>节流 (ms)</label><input type="number" id="a-throttle" min="0" max="5000" /></div>
+            <div><label>超时 (秒)</label><input type="number" id="a-timeout" min="5" max="180" /></div>
+          </div>
+          <label>传输模式</label>
           <select id="a-mode" onchange="document.getElementById('quick-sync-mode').value=this.value">
-            <option value="auto">auto（自动决策：大数据量自动分卷压缩打包）</option>
-            <option value="archive">archive（强制分卷压缩打包 → 服务端解压入库）</option>
-            <option value="stream">stream（强制逐批流式直传）</option>
+            <option value="auto">auto（自动决策）</option>
+            <option value="archive">archive（分卷压缩打包）</option>
+            <option value="stream">stream（流式直传）</option>
           </select>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
             <div><label>自动打包阈值 (条)</label><input type="number" id="a-arch-th" min="100" max="100000" /></div>
-            <div><label>每包消息上限 (条)</label><input type="number" id="a-arch-chunk" min="1000" max="40000" /></div>
+            <div><label>每包上限 (条)</label><input type="number" id="a-arch-chunk" min="1000" max="40000" /></div>
           </div>
-          <label class="chk"><input type="checkbox" id="a-snap"> 读取前复制只读快照（推荐，防锁定冲突）</label>
+        </details>
+        <div class="btns">
+          <button class="btn ok" onclick="saveCfg()">💾 保存设置</button>
+          <button class="btn" onclick="refreshStatus()">测试连接</button>
         </div>
       </div>
-      <div class="btns">
-        <button class="btn ok" onclick="saveCfg()">💾 保存高级设置</button>
-        <button class="btn" onclick="refreshStatus()">🩺 测试服务器连接</button>
+
+      <div class="card">
+        <h2>云端控制与只读 Key</h2>
+        <label class="chk"><input type="checkbox" id="srv-media-en"> 允许服务器接收媒体上传</label>
+        <div style="display:flex;gap:8px;align-items:end">
+          <div style="flex:1"><label>媒体总配额 (MB)</label><input type="number" id="srv-media-quota" min="10" max="20480" value="1024" /></div>
+          <button class="btn" onclick="saveSrvMedia()">更新配额</button>
+        </div>
+        <label style="margin-top:12px">快速新建只读 MCP Key</label>
+        <div style="display:flex;gap:8px"><input type="text" id="new-key-label" placeholder="例：claude / cursor"><button class="btn pri" onclick="createKey()">创建</button></div>
+        <pre id="key-out" style="margin-top:8px;max-height:110px">点击“刷新状态”查看 Key 列表</pre>
+
+        <details class="fold danger-fold">
+          <summary><span style="color:#fda4af">危险操作：删除云端数据</span></summary>
+          <label>按会话 ID 删除</label>
+          <div style="display:flex;gap:8px"><input type="text" id="del-sid" placeholder="session_id / wxid" /><button class="btn danger sm" onclick="delSession()">删除</button></div>
+          <label>按日期区间删除</label>
+          <div style="display:flex;gap:6px"><input type="date" id="del-d0"><input type="date" id="del-d1"><button class="btn danger sm" onclick="delRange()">删除</button></div>
+          <div class="btns">
+            <button class="btn danger sm" onclick="delMedia()">清空云端媒体</button>
+            <button class="btn danger sm" onclick="wipeAll()">清空整个云端库</button>
+          </div>
+        </details>
+
+        <details class="fold">
+          <summary><span>服务器实时状态 JSON</span></summary>
+          <pre id="srv-json" style="max-height:200px">等待刷新…</pre>
+        </details>
       </div>
     </div>
   </div>
@@ -819,6 +827,7 @@ function fillForm(cfg) {
   document.getElementById("l-dec").value = l.decrypted_dir || "";
   document.getElementById("l-acc").value = l.account_name || "";
   document.getElementById("l-cmd").value = l.custom_decrypt_cmd || "";
+  document.getElementById("l-stt-engine").value = l.stt_engine || "sensevoice";
   document.getElementById("l-wcli").value = l.whisper_cli || "";
   document.getElementById("l-wmodel").value = l.whisper_model || "";
   document.getElementById("sch-time").value = (cfg.schedule && cfg.schedule.prompt_time) || "21:30";
@@ -862,6 +871,7 @@ function collectCfg() {
       account_name: document.getElementById("l-acc").value.trim(),
       key_hex: document.getElementById("l-key").value.trim(),
       custom_decrypt_cmd: document.getElementById("l-cmd").value.trim(),
+      stt_engine: document.getElementById("l-stt-engine").value || "sensevoice",
       whisper_cli: document.getElementById("l-wcli").value.trim(),
       whisper_model: document.getElementById("l-wmodel").value.trim(),
       snapshot_before_read: document.getElementById("a-snap").checked,
@@ -919,18 +929,18 @@ function setBusyButtons(busy) {
 }
 
 function renderSummary(res) {
-  const grid = document.getElementById("summary-grid");
+  const fold = document.getElementById("summary-fold");
   if (!res || (!Array.isArray(res.top_sessions) && !Array.isArray(res.redaction_samples))) {
-    grid.classList.add("hide");
+    fold.classList.add("hide");
     return;
   }
   const tops = res.top_sessions || [];
   const samples = res.redaction_samples || [];
   if (!tops.length && !samples.length) {
-    grid.classList.add("hide");
+    fold.classList.add("hide");
     return;
   }
-  grid.classList.remove("hide");
+  fold.classList.remove("hide");
   const maxCnt = Math.max(1, ...tops.map(x => Number(x.count || 0)));
   document.getElementById("top-sessions").innerHTML = tops.length
     ? tops.slice(0, 10).map(x => {
@@ -1006,10 +1016,10 @@ function renderJob(job) {
     pillTxt.textContent = `${job.title} · 有异常`;
   }
 
-  // Stepper
+  // Stepper removed in simplified view (kept null-safe)
   const stepper = document.getElementById("stepper");
   const steps = job.steps || [];
-  if (steps.length > 0) {
+  if (stepper && steps.length > 0) {
     stepper.style.gridTemplateColumns = `repeat(${Math.min(7, Math.max(2, steps.length))}, 1fr)`;
     stepper.innerHTML = steps.map((s, idx) => {
       let ico = String(idx + 1);
@@ -1035,19 +1045,10 @@ function renderJob(job) {
   document.getElementById("main-bar-label").textContent = job.phase_label || "-";
   document.getElementById("main-bar-pct").textContent = job.indeterminate ? "处理中…" : (pctNum.toFixed(1) + "%");
 
-  // Sub bar
-  const subFill = document.getElementById("sub-bar-fill");
-  const subPct = Number(job.phase_pct || 0);
-  subFill.className = "bar-fill sub" + (running ? " running" : "");
-  if (running && job.indeterminate) subFill.classList.add("indet");
-  subFill.style.width = job.indeterminate ? "36%" : (Math.max(0, Math.min(100, subPct)).toFixed(1) + "%");
-  document.getElementById("sub-bar-label").textContent = "当前子项：" + (job.current_item || job.phase_label || "-");
-  document.getElementById("sub-bar-pct").textContent = job.indeterminate ? "进行中" : (subPct.toFixed(1) + "%");
-
-  // Detail banner
-  const db = document.getElementById("detail-banner");
-  db.className = "detail-banner" + (job.status === "done" ? " ok" : job.status === "cancelled" ? " warn" : job.status === "error" ? " err" : "");
-  document.getElementById("detail-text").textContent = job.detail || "-";
+  // Live detail text
+  const detEl = document.getElementById("detail-text");
+  detEl.style.color = job.status === "done" ? "#a7f3d0" : job.status === "cancelled" ? "#fde68a" : job.status === "error" ? "#fda4af" : "#cbd5e1";
+  detEl.textContent = job.detail || "-";
 
   // Telemetry tiles
   const totMsgs = m.messages_total ? Number(m.messages_total).toLocaleString() : "-";
@@ -1144,6 +1145,18 @@ async function refreshStatus() {
   document.getElementById("k-dec").className = "v " + (r.local_decrypted_ok ? "ok" : "warn");
   document.getElementById("k-dec-sub").textContent = r.local_decrypted_dir ? r.local_decrypted_dir.split(/[\\/]/).pop() : "请在解密页配置";
   document.getElementById("sch-out").textContent = JSON.stringify(r.stt, null, 2);
+  const sttObj = r.stt || {};
+  const depBox = document.getElementById("stt-dep-pills");
+  if (depBox) {
+    const pill = (label, ok) => `<span class="dep-pill ${ok ? "ok" : "miss"}">${ok ? "✓" : "○"} ${esc(label)}</span>`;
+    depBox.innerHTML = [
+      pill("pilk", !!sttObj.pilk_available),
+      pill("sherpa-onnx", !!sttObj.sherpa_available),
+      pill("SenseVoice 模型", !!sttObj.sensevoice_ready),
+      pill("whisper-cli", !!sttObj.cli_available),
+      `<span class="dep-pill">缓存 ${Number(sttObj.cached_entries || 0).toLocaleString()} 条</span>`,
+    ].join("");
+  }
   if (r.last_sync_at) {
     const d = new Date(r.last_sync_at * 1000);
     document.getElementById("k-last-sub").textContent = "上次同步：" + d.toLocaleString();
@@ -1226,6 +1239,7 @@ function clearLogView() {
 }
 
 function toggleRawJson() {
+  document.getElementById("fold-logs").open = true;
   document.getElementById("raw-json").classList.toggle("hide");
 }
 
