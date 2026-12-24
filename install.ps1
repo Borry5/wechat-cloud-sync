@@ -17,7 +17,12 @@ if (-not (Test-Path $Parent)) { New-Item -ItemType Directory -Force -Path $Paren
 if (Test-Path "$InstallDir\.git") {
     git -C $InstallDir pull --ff-only
 } else {
-    if ((Get-Command gh -ErrorAction SilentlyContinue) -and (gh auth status 2>$null)) {
+    $UseGh = $false
+    if (Get-Command gh -ErrorAction SilentlyContinue) {
+        gh auth status *> $null
+        if ($LASTEXITCODE -eq 0) { $UseGh = $true }
+    }
+    if ($UseGh) {
         gh repo clone $Repo $InstallDir
     } else {
         git clone "git@github.com:$Repo.git" $InstallDir

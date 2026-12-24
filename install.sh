@@ -40,7 +40,7 @@ exec "${INSTALL_DIR}/.venv/bin/python" "${INSTALL_DIR}/assistant/cli.py" "\$@"
 EOF
 chmod +x "$BIN_DIR/wechat-sync"
 
-if [[ "$(uname -s)" == "Darwin" && -x "$INSTALL_DIR/packaging/build_macos_dmg.sh" ]]; then
+if [[ "$(uname -s)" == "Darwin" && -f "$INSTALL_DIR/packaging/build_macos_dmg.sh" ]]; then
   echo "==> Building /Applications/WeChatCloudSync.app..."
   bash "$INSTALL_DIR/packaging/build_macos_dmg.sh" --install-app --no-dmg
   echo "Installed macOS app: /Applications/WeChatCloudSync.app"
