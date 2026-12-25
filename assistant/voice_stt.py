@@ -347,6 +347,30 @@ def load_global_stt_cache() -> dict[tuple[str, int, int], str]:
     return out
 
 
+def load_global_stt_cache_by_server_id() -> dict[tuple[str, int], str]:
+    """Secondary cache index keyed by stable `(session_id, server_id)` so DB re-sharding never re-transcribes old clips."""
+    out: dict[tuple[str, int], str] = {}
+    cp = stt_cache_path()
+    if not cp.is_file():
+        return out
+    try:
+        with open(cp, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                if not ln.strip():
+                    continue
+                try:
+                    obj = json.loads(ln)
+                    sid = str(obj.get("session_id") or "")
+                    srv = int(obj.get("server_id") or 0)
+                    if sid and srv > 0:
+                        out[(sid, srv)] = str(obj.get("text") or "")
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
 def _load_media_voice_index(dec_dir: Path) -> dict[tuple[str, int, int], tuple[Path, int, int]]:
     idx: dict[tuple[str, int, int], tuple[Path, int, int]] = {}
     msg_dir = dec_dir / "message"
@@ -484,8 +508,9 @@ def transcribe_from_media_dbs(
     exp_home = Path(str((cfg.get("local") or {}).get("export_home") or "")).expanduser()
     existing_cache = wechat_local.load_whisper_cache(exp_home)
     global_cache = load_global_stt_cache()
+    global_cache_srv = load_global_stt_cache_by_server_id()
     media_idx = _load_media_voice_index(dec_dir)
-    _log(f"语音引擎：{chosen_engine} · 语音库 {len(media_idx):,} 条 SILK · 已有缓存 {len(global_cache):,} 条")
+    _log(f"语音引擎：{chosen_engine} · 语音库 {len(media_idx):,} 条 SILK · 已有缓存 {len(global_cache):,} 条 (server_id 索引 {len(global_cache_srv):,})")
 
     # Collect todo items ordered strictly by `kinds`
     session_metas: dict[str, dict[str, Any]] = {}
@@ -517,7 +542,7 @@ def transcribe_from_media_dbs(
                 for r in conn.execute(sel):
                     lid, srv_id, ct = int(r[0] or 0), int(r[1] or 0), int(r[4] or 0)
                     key = (u, ct, lid)
-                    if key in global_cache or key in existing_cache:
+                    if key in global_cache or key in existing_cache or (srv_id > 0 and (u, srv_id) in global_cache_srv):
                         continue
                     raw_txt = wechat_local._decompress_maybe(r[5])
                     packed = bytes(r[6]) if (has_p and r[6] is not None) else None
