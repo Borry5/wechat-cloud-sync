@@ -947,14 +947,21 @@ def make_handler(state: AppState):
     return Handler
 
 
-def _default_local_mcp_dir() -> Path:
+def _default_app_data_dir() -> Path:
     env_home = os.environ.get("WX_SYNC_HOME", "").strip()
     if env_home:
-        return Path(env_home).expanduser() / "mcp-local"
+        return Path(env_home).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "WeChatCloudSync"
     if os.name == "nt":
-        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or str(Path.home())
-        return Path(base) / "WeChatCloudSync" / "mcp-local"
-    return Path.home() / ".wechat-cloud-sync" / "mcp-local"
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+        return Path(base) / "WeChatCloudSync"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share") / "wechat-cloud-sync"
+
+
+def _default_local_mcp_dir() -> Path:
+    return _default_app_data_dir() / "mcp-local"
 
 
 def _ensure_local_keys(state_dir: Path) -> tuple[str, str, bool]:
@@ -985,14 +992,7 @@ def _ensure_local_keys(state_dir: Path) -> tuple[str, str, bool]:
 
 
 def _configure_assistant_local(url: str, admin_key: str) -> Path:
-    env_home = os.environ.get("WX_SYNC_HOME", "").strip()
-    if env_home:
-        cfg_dir = Path(env_home).expanduser()
-    elif os.name == "nt":
-        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or str(Path.home())
-        cfg_dir = Path(base) / "WeChatCloudSync"
-    else:
-        cfg_dir = Path.home() / ".wechat-cloud-sync"
+    cfg_dir = _default_app_data_dir()
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cp = cfg_dir / "config.json"
     data: dict[str, Any] = {}

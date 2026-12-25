@@ -42,16 +42,23 @@ TYPE_NAMES = {
 
 
 def find_decrypted_dir(cfg: dict[str, Any]) -> Path | None:
+    import config
+
     local = cfg.get("local") or {}
+    account_name = str(local.get("account_name") or "").strip()
     explicit = str(local.get("decrypted_dir") or "").strip()
     if explicit:
         p = Path(explicit).expanduser()
         if (p / "message").is_dir():
             return p
-    exp_home = Path(str(local.get("export_home") or "")).expanduser()
-    dec_root = exp_home / "decrypted"
-    if dec_root.is_dir():
-        account_name = str(local.get("account_name") or "").strip()
+    # Prefer OS-standard application data directory first, then legacy export_home/decrypted
+    roots = [config.default_decrypted_root()]
+    exp_home = str(local.get("export_home") or "").strip()
+    if exp_home:
+        roots.append(Path(exp_home).expanduser() / "decrypted")
+    for dec_root in roots:
+        if not dec_root.is_dir():
+            continue
         if account_name and (dec_root / account_name / "message").is_dir():
             return dec_root / account_name
         for child in sorted(dec_root.iterdir()):

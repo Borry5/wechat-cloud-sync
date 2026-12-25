@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import backup_restore  # noqa: E402
 import config  # noqa: E402
 import scheduler  # noqa: E402
 import server_control  # noqa: E402
@@ -61,6 +62,20 @@ def main() -> int:
     p_stt.add_argument("--no-push", action="store_true")
 
     sub.add_parser("status", help="Show local & cloud status")
+    sub.add_parser("paths", help="Show OS-standard application data directories")
+
+    p_bs = sub.add_parser("backup-scan", help="Inspect WeChat backup (.xb SQLite or 4.x RMFH xwechat_backup/)")
+    p_bs.add_argument("backup_path", type=str)
+    p_bs.add_argument("--after-ts", type=int, default=0)
+
+    p_br = sub.add_parser("backup-restore", help="Restore text/voice metadata from .xb backup (auto key) or 4.x RMFH (with key)")
+    p_br.add_argument("backup_path", type=str)
+    p_br.add_argument("--out-dir", type=Path, default=None)
+    p_br.add_argument("--imei", default="")
+    p_br.add_argument("--uin", default="")
+    p_br.add_argument("--rmfh-key-hex", default="")
+    p_br.add_argument("--after-ts", type=int, default=0)
+    p_br.add_argument("--max-packages", type=int, default=0)
 
     p_dec = sub.add_parser("decrypt", help="Explicitly refresh decrypted DB (anti-ban opt-in)")
     p_dec.add_argument("--capture-key", action="store_true")
@@ -145,6 +160,33 @@ def main() -> int:
             upload_every=args.upload_every,
             stdout_progress=True,
         )
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "paths":
+        _print_json({
+            "app_data_dir": str(config.default_config_dir()),
+            "config_path": str(config.config_path()),
+            "state_path": str(config.state_path()),
+            "decrypted_root": str(config.default_decrypted_root()),
+            "decrypted_text_dir": str(config.default_decrypted_text_dir()),
+            "log_path": str(config.app_log_path()),
+        })
+        return 0
+    if args.cmd == "backup-scan":
+        _print_json(backup_restore.scan_backup(args.backup_path, after_ts=args.after_ts))
+        return 0
+    if args.cmd == "backup-restore":
+        kind = backup_restore.detect_backup(Path(args.backup_path))
+        if kind == "xb_sqlite":
+            res = backup_restore.restore_xb_backup(args.backup_path, args.out_dir, imei=args.imei, uin=args.uin)
+        else:
+            res = backup_restore.restore_rmfh_backup(
+                args.backup_path,
+                args.out_dir,
+                key_hex=args.rmfh_key_hex,
+                after_ts=args.after_ts,
+                max_packages=args.max_packages,
+            )
         _print_json(res)
         return 0 if res.get("ok") else 1
     if args.cmd == "status":

@@ -1,24 +1,93 @@
-"""Cross-platform configuration & sync-state storage (~/.wechat-cloud-sync/)."""
+"""Cross-platform OS-standard application data directory, config & sync-state storage.
+
+Standard directories:
+- macOS:   ~/Library/Application Support/WeChatCloudSync   (logs: ~/Library/Logs/WeChatCloudSync)
+- Windows: %LOCALAPPDATA%\\WeChatCloudSync
+- Linux:   ${XDG_DATA_HOME:-~/.local/share}/wechat-cloud-sync
+Override anytime with the `WX_SYNC_HOME` environment variable.
+"""
 
 from __future__ import annotations
 
 import copy
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
 import redaction
 
+APP_NAME_DIR = "WeChatCloudSync"
+
+
+def legacy_config_dirs() -> list[Path]:
+    out: list[Path] = []
+    if os.name == "nt":
+        roaming = os.environ.get("APPDATA", "").strip()
+        if roaming:
+            out.append(Path(roaming) / APP_NAME_DIR)
+    else:
+        out.append(Path.home() / ".wechat-cloud-sync")
+    return out
+
 
 def default_config_dir() -> Path:
     if os.environ.get("WX_SYNC_HOME"):
         return Path(os.environ["WX_SYNC_HOME"]).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME_DIR
     if os.name == "nt":
-        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or str(Path.home())
-        return Path(base) / "WeChatCloudSync"
-    return Path.home() / ".wechat-cloud-sync"
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+        return Path(base) / APP_NAME_DIR
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    return (Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share") / "wechat-cloud-sync"
+
+
+def default_decrypted_root() -> Path:
+    return default_config_dir() / "decrypted"
+
+
+def default_decrypted_text_dir() -> Path:
+    return default_config_dir() / "decrypted_text"
+
+
+def app_log_path() -> Path:
+    if sys.platform == "darwin" and not os.environ.get("WX_SYNC_HOME"):
+        return Path.home() / "Library" / "Logs" / APP_NAME_DIR / "app.log"
+    return default_config_dir() / "logs" / "app.log"
+
+
+def migrate_legacy_data() -> list[str]:
+    """Non-destructively copy legacy config/state/cache into OS-standard app data dir if missing."""
+    if os.environ.get("WX_SYNC_HOME"):
+        return []
+    dst = default_config_dir()
+    migrated: list[str] = []
+    for leg in legacy_config_dirs():
+        if not leg.is_dir() or leg.resolve() == dst.resolve():
+            continue
+        dst.mkdir(parents=True, exist_ok=True)
+        for name in ("config.json", "sync_state.json", "voice_transcripts_cache.jsonl"):
+            s, t = leg / name, dst / name
+            if s.is_file() and not t.exists():
+                shutil.copy2(s, t)
+                if os.name != "nt":
+                    try:
+                        os.chmod(t, 0o600 if name.endswith(".json") else 0o644)
+                    except OSError:
+                        pass
+                migrated.append(name)
+        for dname in ("models", "mcp-local"):
+            sd, td = leg / dname, dst / dname
+            if sd.is_dir() and not td.exists():
+                try:
+                    shutil.copytree(sd, td)
+                    migrated.append(f"{dname}/")
+                except OSError:
+                    pass
+    return migrated
 
 
 def default_wechat_data_root() -> str:
@@ -83,8 +152,9 @@ def default_config() -> dict[str, Any]:
         "local": {
             "wechat_data_root": default_wechat_data_root(),
             "export_home": str(exp_home),
-            "decrypted_dir": "",  # auto-detected under export_home/decrypted/<account> if blank
+            "decrypted_dir": "",  # auto-detected under OS-standard app_data_dir/decrypted/<account> if blank
             "account_name": "",
+            "backup_path": "",    # optional WeChat backup dir (xwechat_backup/) or .xb file
             "key_hex": "",
             "key_file": "",
             "custom_decrypt_cmd": "",  # optional external tool template e.g. "pywxdump ..."
@@ -142,6 +212,7 @@ def state_path() -> Path:
 
 
 def load_config() -> dict[str, Any]:
+    migrate_legacy_data()
     cfg = default_config()
     p = config_path()
     if p.is_file():
@@ -211,4 +282,10 @@ def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
     kh = str(view["local"].get("key_hex") or "")
     view["local"]["has_key_hex"] = bool(kh)
     view["local"]["key_hex"] = ""
+    view["paths"] = {
+        "app_data_dir": str(default_config_dir()),
+        "decrypted_root": str(default_decrypted_root()),
+        "decrypted_text_dir": str(default_decrypted_text_dir()),
+        "log_path": str(app_log_path()),
+    }
     return view

@@ -320,9 +320,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         targetPort = findFreePort(startingAt: targetPort)
         allowHostPort = "127.0.0.1:\(targetPort)"
 
-        let homeData = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".wechat-cloud-sync")
-        try? FileManager.default.createDirectory(at: homeData, withIntermediateDirectories: true)
-        let logURL = homeData.appendingPathComponent("app.log")
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library")
+            .appendingPathComponent("Logs")
+            .appendingPathComponent("WeChatCloudSync")
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let logURL = logsDir.appendingPathComponent("app.log")
         if !FileManager.default.fileExists(atPath: logURL.path) {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
         }

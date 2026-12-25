@@ -14,6 +14,10 @@ Open-source, privacy-first **WeChat 4.x** local/cloud sync assistant, **read-onl
   - `POST /ingest/media` — Optional media storage (disabled by default).
   - `GET/POST /control/*` & `/admin/*` — Remote delete, retroactive redaction policy toggle & re-run, key management, PBKDF2-SHA256 `600k` admin login, RFC 6238 TOTP 2FA, and optional `X-Comm-Key` (`wx_comm_...`).
 - **`assistant/` — Cross-Platform Desktop Assistant (macOS 12.0+ / Windows 10+ / Linux)**:
+  - **OS-standard application data directory**: macOS `~/Library/Application Support/WeChatCloudSync` (logs: `~/Library/Logs/WeChatCloudSync`), Windows `%LOCALAPPDATA%\WeChatCloudSync`, Linux `${XDG_DATA_HOME:-~/.local/share}/wechat-cloud-sync` (override with `WX_SYNC_HOME`; automatic non-destructive migration from legacy paths).
+  - **Backup inspector & restorer (`backup-scan` / `backup-restore`)**:
+    - `.xb` SQLite NAS/migration backups (`duyufansh2008/wx-backup-decrypt` algorithm): **automatic known-plaintext XOR key recovery** (+ IMEI/UIN & single-byte fallback) restoring text messages & voice entries to JSONL.
+    - WeChat 4.x `xwechat_backup/` (`RMFH`/`RMFT` AES-GCM): full offline incremental package scanner + optional key-supplied AES-GCM decryption & `.tar.enc` media extraction (`--rmfh-key-hex`; honestly reports `key_required` when no session key is provided, never hooks live WeChat).
   - Standalone native macOS Universal (`arm64` + `x86_64`) `WKWebView` app (`WeChatCloudSync.app`), Windows/Linux `pywebview` or Edge/Chrome `--app=` window.
   - Clean 5-tab UI: `同步 / AI 接入 / 范围与脱敏 / 解密与语音 / 设置与云端`.
   - **High-speed offline ASR**: Default **`SenseVoice Small INT8` via `sherpa-onnx`** (parallel multi-worker CPU, pure-RAM SILK→PCM→float32 decoding, zero temp WAV files, auto-punctuated, zero subtitle hallucinations, **~63.8x realtime on Apple M4** vs `0.5–0.7 clips/s` with `whisper-cli`), auto-download & Whisper fallback.

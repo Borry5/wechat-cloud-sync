@@ -298,6 +298,73 @@ class TestAssistantEndToEnd(unittest.TestCase):
         merged = wechat_local.load_whisper_cache(self.base / "export")
         self.assertEqual(merged.get(("wxid_alice", 1735689660, 2)), "本地缓存转写")
 
+    def test_app_data_paths_and_backup_restore(self) -> None:
+        import backup_restore
+
+        # 1. Standard paths exposed via public_config_view
+        view = config.public_config_view(self.cfg)
+        self.assertEqual(view["paths"]["app_data_dir"], str(config.default_config_dir()))
+        self.assertTrue(view["paths"]["decrypted_root"].endswith("decrypted"))
+
+        # 2. Synthetic .xb SQLite backup (XOR single-byte key = 0x5A)
+        xb_path = self.base / "nas_test.xb"
+        k = 0x5A
+        def _xhex(s: str) -> str:
+            return bytes(b ^ k for b in s.encode("utf-8")).hex()
+        con = sqlite3.connect(xb_path)
+        con.execute("CREATE TABLE wx_friend (userName TEXT, conRemark TEXT, nickname TEXT)")
+        con.execute("INSERT INTO wx_friend VALUES ('wxid_f1', '老友', 'OldFriend')")
+        con.execute("CREATE TABLE wx_backup_history (display TEXT, talkerId TEXT, endTime INT)")
+        con.execute("INSERT INTO wx_backup_history VALUES (?, 'wxid_f1', 1735689600)", ("晚上一起吃火锅吧",))
+        con.execute("CREATE TABLE wx_chat (session TEXT, create_time INT, msg_type INT, is_send INT, content TEXT)")
+        con.execute("INSERT INTO wx_chat VALUES ('wxid_f1', 1735689600, 1, 0, ?)", (_xhex("晚上一起吃火锅吧"),))
+        con.execute("INSERT INTO wx_chat VALUES ('wxid_f1', 1735689660, 1, 1, ?)", (_xhex("好啊七点见"),))
+        con.execute("INSERT INTO wx_chat VALUES ('wxid_f1', 1735689700, 34, 0, '')")
+        con.commit()
+        con.close()
+
+        sc_xb = backup_restore.scan_backup(str(xb_path))
+        self.assertTrue(sc_xb["ok"])
+        self.assertEqual(sc_xb["format"], "xb_sqlite")
+        self.assertTrue(sc_xb["key_auto_recoverable"])
+        res_xb = backup_restore.restore_xb_backup(str(xb_path), self.base / "out_xb")
+        self.assertTrue(res_xb["ok"])
+        self.assertEqual((res_xb["messages"], res_xb["me_messages"], res_xb["voices"]), (3, 1, 1))
+        idx_obj = json.loads((self.base / "out_xb" / "index.json").read_text(encoding="utf-8"))
+        lines = [json.loads(ln) for ln in (self.base / "out_xb" / idx_obj["items"][0]["file"]).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(lines[0]["c"], "晚上一起吃火锅吧")
+        self.assertEqual(lines[1]["c"], "好啊七点见")
+        self.assertTrue(lines[1]["me"])
+
+        # 3. Synthetic WeChat 4.x RMFH/RMFT AES-256-GCM ChatPackage
+        bk_dir = self.base / "xwechat_backup" / "wxid_owner" / "dev" / "files" / "1" / "abc" / "ChatPackage"
+        bk_dir.mkdir(parents=True)
+        aes_key = bytes.fromhex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+        nonce = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
+        try:
+            from Crypto.Cipher import AES  # type: ignore
+            has_crypto = True
+        except Exception:
+            has_crypto = False
+        if has_crypto:
+            cipher = AES.new(aes_key, AES.MODE_GCM, nonce=nonce)
+            ct, tag = cipher.encrypt_and_digest(b"\x0a\x18" + "你好这是备份消息测试".encode("utf-8"))
+            rmfh = b"RMFH" + b"\x00" * 15 + nonce + b"\x00" * (128 - 31)
+            rmft = b"RMFT" + b"\x00" * 6 + tag + b"\x00" * (128 - 26)
+            (bk_dir / "1735689600000-1798122427000").write_bytes(rmfh + ct + rmft)
+            sc_r = backup_restore.scan_backup(str(self.base / "xwechat_backup"), after_ts=1735689600)
+            self.assertTrue(sc_r["ok"])
+            self.assertEqual(sc_r["format"], "rmfh_xwechat")
+            self.assertEqual(sc_r["incremental_packages"], 1)
+            no_key = backup_restore.restore_rmfh_backup(str(self.base / "xwechat_backup"))
+            self.assertFalse(no_key["ok"])
+            self.assertEqual(no_key["status"], "key_required")
+            with_key = backup_restore.restore_rmfh_backup(str(self.base / "xwechat_backup"), self.base / "out_rmfh", key_hex=aes_key.hex())
+            self.assertTrue(with_key["ok"])
+            self.assertEqual(with_key["gcm_tag_verified"], 1)
+            pkg_json = json.loads((self.base / "out_rmfh" / "packages" / "1735689600000-1798122427000.json").read_text(encoding="utf-8"))
+            self.assertTrue(any("你好这是备份消息测试" in s for s in pkg_json["strings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

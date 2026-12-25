@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import backup_restore
 import config
 import jobs
 import redaction
@@ -325,7 +326,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="dot pulse" id="live-dot"></span>
         <span id="live-pill-txt">同步中</span>
       </div>
-      <div class="note">配置存本机 0600</div>
+      <div class="note" id="hdr-data-hint">应用数据目录（0600）</div>
     </div>
   </header>
 
@@ -623,6 +624,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="bar-track sub"><div class="bar-fill running indet"></div></div>
         </div>
         <pre id="dec-out" style="margin-top:10px;max-height:150px">默认同步不触碰微信进程；仅手动点击按钮才执行解密。</pre>
+        <div class="note" id="app-paths-hint" style="margin-top:8px;word-break:break-all"></div>
+        <details class="fold">
+          <summary><span>从微信备份文件还原（.xb 直解 / 4.x RMFH 扫描）</span></summary>
+          <label>备份文件或目录路径（.xb 或 xwechat_backup/）</label>
+          <input type="text" id="l-backup" placeholder="例：/Volumes/.../xwechat_backup 或 xxx.xb" />
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div><label>IMEI（仅 .xb 备用）</label><input type="text" id="bk-imei" placeholder="可选" /></div>
+            <div><label>UIN（仅 .xb 备用）</label><input type="text" id="bk-uin" placeholder="可选" /></div>
+          </div>
+          <label>4.x RMFH 会话密钥 Hex（可选；无密钥时仅扫描与校验增量）</label>
+          <input type="password" id="bk-rmfh-key" placeholder="32 或 64 位十六进制" />
+          <div class="btns">
+            <button class="btn sm" onclick="scanBackupUI()">扫描备份</button>
+            <button class="btn pri sm" onclick="restoreBackupUI()">尝试还原文本/语音</button>
+          </div>
+          <pre id="bk-out" style="margin-top:8px;max-height:150px">支持 .xb 已知明文自动异或直解（wx-backup-decrypt），以及微信 4.x RMFH/RMFT 增量扫描与带密钥 AES-GCM 解包。</pre>
+        </details>
       </div>
 
       <div class="card">
@@ -826,6 +844,12 @@ function fillForm(cfg) {
   document.getElementById("l-home").value = l.export_home || "";
   document.getElementById("l-dec").value = l.decrypted_dir || "";
   document.getElementById("l-acc").value = l.account_name || "";
+  document.getElementById("l-backup").value = l.backup_path || "";
+  if (cfg.paths && cfg.paths.app_data_dir) {
+    document.getElementById("hdr-data-hint").textContent = "标准数据目录 (0600)";
+    document.getElementById("hdr-data-hint").title = cfg.paths.app_data_dir;
+    document.getElementById("app-paths-hint").textContent = "应用数据目录：" + cfg.paths.app_data_dir + "（解密库默认：" + cfg.paths.decrypted_root + "）";
+  }
   document.getElementById("l-cmd").value = l.custom_decrypt_cmd || "";
   document.getElementById("l-stt-engine").value = l.stt_engine || "sensevoice";
   document.getElementById("l-wcli").value = l.whisper_cli || "";
@@ -869,6 +893,7 @@ function collectCfg() {
       export_home: document.getElementById("l-home").value.trim(),
       decrypted_dir: document.getElementById("l-dec").value.trim(),
       account_name: document.getElementById("l-acc").value.trim(),
+      backup_path: document.getElementById("l-backup").value.trim(),
       key_hex: document.getElementById("l-key").value.trim(),
       custom_decrypt_cmd: document.getElementById("l-cmd").value.trim(),
       stt_engine: document.getElementById("l-stt-engine").value || "sensevoice",
@@ -1318,6 +1343,30 @@ async function runDecrypt(capture) {
     document.getElementById("dec-out").textContent = JSON.stringify(r, null, 2);
     toast(r.error || "解密启动失败");
   }
+}
+
+async function scanBackupUI() {
+  const bp = document.getElementById("l-backup").value.trim();
+  if (!bp) return toast("请先填入备份文件或目录路径");
+  await saveCfg();
+  document.getElementById("bk-out").textContent = "正在扫描备份结构…";
+  const r = await api("/api/backup/scan", { path: bp });
+  document.getElementById("bk-out").textContent = JSON.stringify(r, null, 2);
+}
+
+async function restoreBackupUI() {
+  const bp = document.getElementById("l-backup").value.trim();
+  if (!bp) return toast("请先填入备份文件或目录路径");
+  await saveCfg();
+  document.getElementById("bk-out").textContent = "正在尝试还原…";
+  const r = await api("/api/backup/restore", {
+    path: bp,
+    imei: document.getElementById("bk-imei").value.trim(),
+    uin: document.getElementById("bk-uin").value.trim(),
+    rmfh_key_hex: document.getElementById("bk-rmfh-key").value.trim(),
+  });
+  document.getElementById("bk-out").textContent = JSON.stringify(r, null, 2);
+  toast(r.ok ? "备份还原完成" : (r.status === "key_required" ? "4.x 备份需要会话密钥或先在微信恢复" : "还原失败，请查看详情"));
 }
 
 async function installSched() {
@@ -1840,6 +1889,23 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                     worker=_dec_worker,
                 )
                 self._reply_json(200 if ok else 409, payload)
+                return
+            if path == "/api/backup/scan":
+                p = str(body.get("path") or "").strip()
+                self._reply_json(200, backup_restore.scan_backup(p, after_ts=int(body.get("after_ts") or 0)))
+                return
+            if path == "/api/backup/restore":
+                p = str(body.get("path") or "").strip()
+                kind = backup_restore.detect_backup(Path(p)) if p else "unknown"
+                if kind == "xb_sqlite":
+                    res = backup_restore.restore_xb_backup(p, imei=str(body.get("imei") or ""), uin=str(body.get("uin") or ""))
+                else:
+                    res = backup_restore.restore_rmfh_backup(
+                        p,
+                        key_hex=str(body.get("rmfh_key_hex") or ""),
+                        after_ts=int(body.get("after_ts") or 0),
+                    )
+                self._reply_json(200, res)
                 return
             if path == "/api/schedule":
                 act = body.get("action")
