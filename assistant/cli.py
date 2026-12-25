@@ -14,6 +14,8 @@ if str(HERE) not in sys.path:
 
 import backup_restore  # noqa: E402
 import config  # noqa: E402
+import media_archive  # noqa: E402
+import qq_local  # noqa: E402
 import scheduler  # noqa: E402
 import server_control  # noqa: E402
 import sync_engine  # noqa: E402
@@ -50,8 +52,30 @@ def main() -> int:
     p_sync.add_argument("--full", action="store_true")
     p_sync.add_argument("--limit", type=int, default=0)
     p_sync.add_argument("--mode", choices=["auto", "archive", "stream"], default="")
+    p_sync.add_argument("--source", choices=["wechat", "qq", "all"], default="")
     p_sync.add_argument("--only-private", action="store_true")
     p_sync.add_argument("--only-groups", action="store_true")
+
+    p_si_prof = sub.add_parser("server-import", help="Import a server connection profile JSON file")
+    p_si_prof.add_argument("profile_json", type=Path)
+    p_si_prof.add_argument("--test", action="store_true", help="Probe /health after importing")
+
+    p_se_prof = sub.add_parser("server-export", help="Export active server connection profile JSON")
+    p_se_prof.add_argument("--name", default="default")
+    p_se_prof.add_argument("--include-secrets", action="store_true")
+    p_se_prof.add_argument("--out", type=Path, default=None)
+
+    sub.add_parser("qq-probe", help="Inspect local QQ NT installation, databases & decrypted exports")
+    p_qi = sub.add_parser("qq-import", help="Import QQ JSON/JSONL export into OS-standard AppData/decrypted/qq/")
+    p_qi.add_argument("src_path", type=Path)
+    p_qi.add_argument("--account", default="default")
+    p_qd = sub.add_parser("qq-decrypt", help="Decrypt local QQ NT history via chatlog-keeper")
+    p_qd.add_argument("--full", action="store_true")
+    p_me = sub.add_parser("media-extract", help="Incrementally copy selected media categories into AppData/decrypted/")
+    p_me.add_argument("src_dir", type=Path)
+    p_me.add_argument("--dest", type=Path, required=True)
+    p_me.add_argument("--types", default="images,video,audio,documents,archives")
+    p_me.add_argument("--full", action="store_true")
 
     p_stt = sub.add_parser("stt-sync", help="Offline SenseVoice/Whisper voice-to-text from media_*.db, uploading ONLY transcripts (no audio)")
     p_stt.add_argument("--engine", choices=["sensevoice", "whisper"], default="", help="Override STT engine (default from config: sensevoice)")
@@ -134,6 +158,8 @@ def main() -> int:
     if args.cmd == "sync":
         if args.mode:
             cfg["server"]["sync_mode"] = args.mode
+        if args.source:
+            cfg["scope"]["sync_sources"] = args.source
         if args.only_private:
             cfg["scope"]["include_private"] = True
             cfg["scope"]["include_groups"] = False
@@ -187,6 +213,41 @@ def main() -> int:
                 after_ts=args.after_ts,
                 max_packages=args.max_packages,
             )
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "server-import":
+        raw_obj = json.loads(args.profile_json.read_text(encoding="utf-8"))
+        config.apply_server_profile(cfg, raw_obj, keep_existing_secrets=True)
+        config.save_config(cfg)
+        out_r: dict[str, object] = {"ok": True, "active_profile": cfg["active_profile"], "base_url": cfg["server"]["base_url"]}
+        if args.test:
+            out_r["health"] = server_control.ServerClient(cfg).health()
+        _print_json(out_r)
+        return 0
+    if args.cmd == "server-export":
+        prof = config.export_server_profile(cfg, name=args.name, include_secrets=args.include_secrets)
+        txt = json.dumps(prof, ensure_ascii=False, indent=2) + "\n"
+        if args.out:
+            args.out.write_text(txt, encoding="utf-8")
+            print(f"Exported server profile -> {args.out}")
+        else:
+            print(txt, end="")
+        return 0
+    if args.cmd == "qq-probe":
+        _print_json(qq_local.probe_qq(cfg))
+        return 0
+    if args.cmd == "qq-import":
+        res = qq_local.import_qq_export(args.src_path, account_name=args.account)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "qq-decrypt":
+        res = qq_local.run_qq_decrypt(cfg, full=args.full, media_opts=cfg["local"].get("media_extract"))
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "media-extract":
+        cats = {x.strip() for x in args.types.split(",") if x.strip()}
+        opts = {"enabled": True, **{c: (c in cats) for c in media_archive.CATEGORY_EXTS}}
+        res = media_archive.extract_media_files([args.src_dir], args.dest, opts, full=args.full)
         _print_json(res)
         return 0 if res.get("ok") else 1
     if args.cmd == "status":

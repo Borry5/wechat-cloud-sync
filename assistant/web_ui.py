@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, urlsplit
 import backup_restore
 import config
 import jobs
+import media_archive
+import qq_local
 import redaction
 import scheduler
 import server_control
@@ -332,10 +334,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab active" data-t="overview">同步</button>
+    <button class="tab" data-t="decrypt">解密</button>
+    <button class="tab" data-t="adv">服务器</button>
     <button class="tab" data-t="ai">AI 接入</button>
     <button class="tab" data-t="scope">范围与脱敏</button>
-    <button class="tab" data-t="decrypt">解密与语音</button>
-    <button class="tab" data-t="adv">设置与云端</button>
   </div>
 
   <!-- 1. 同步（极简主视图） -->
@@ -360,6 +362,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn" id="btn-dry" onclick="runSync(true, false)">预览脱敏</button>
         <button class="btn pri" id="btn-sync" onclick="runSync(false, false)">同步文字</button>
         <button class="btn ok" id="btn-stt" onclick="runSttSync()" title="仅读取本地 media_*.db 转写为文字并回传，绝不上传任何音频文件">语音转文字（仅传字）</button>
+        <select id="quick-source" title="数据来源" onchange="applyQuickSource()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
+          <option value="wechat">仅微信</option>
+          <option value="qq">仅 QQ</option>
+          <option value="all">微信 + QQ</option>
+        </select>
         <select id="quick-scope" title="同步范围" onchange="applyQuickScope()" style="width:auto;padding:6px 10px;border-radius:9px;font-size:12px">
           <option value="both">私聊 + 群聊</option>
           <option value="private">仅私聊</option>
@@ -598,13 +605,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div id="p-decrypt" class="panel">
     <div class="grid">
       <div class="card">
-        <h2>本地数据库解密</h2>
+        <h2>微信本地解密与媒体落盘</h2>
         <label>WeChat 数据目录 (xwechat_files)</label>
         <input type="text" id="l-root" />
         <label>已解密目录 decrypted/&lt;account&gt;（留空自动探测）</label>
         <input type="text" id="l-dec" />
+        <label style="margin-top:8px">解密模式</label>
+        <select id="l-dec-mode">
+          <option value="incremental">增量解密（仅补新变更）</option>
+          <option value="full">全量重解并校验</option>
+        </select>
+        <label class="chk" style="margin-top:8px"><input type="checkbox" id="me-en"> 解密时可选提取本地媒体到 App 数据目录</label>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:2px 8px">
+          <label class="chk"><input type="checkbox" id="me-img"> 照片</label>
+          <label class="chk"><input type="checkbox" id="me-vid"> 视频</label>
+          <label class="chk"><input type="checkbox" id="me-aud"> 音频</label>
+          <label class="chk"><input type="checkbox" id="me-doc"> 文档</label>
+          <label class="chk"><input type="checkbox" id="me-arc"> 压缩包</label>
+          <label class="chk"><input type="checkbox" id="me-oth"> 其他文件</label>
+        </div>
         <div class="btns">
-          <button class="btn ok" onclick="saveCfg()">保存路径</button>
+          <button class="btn ok" onclick="saveCfg()">保存配置</button>
           <button class="btn" id="btn-dec" onclick="runDecrypt(false)">缓存密钥解密</button>
           <button class="btn pri" id="btn-dec-cap" onclick="runDecrypt(true)">提取密钥并解密</button>
         </div>
@@ -668,18 +689,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="btn pri" onclick="installSched()">安装每日提醒</button>
           <button class="btn danger" onclick="removeSched()">取消提醒</button>
         </div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0">
+        <h2>QQ NT 9.x 兼容（chatlog-keeper / JSON 导入）</h2>
+        <label>QQ 数据目录（Windows Tencent Files / macOS QQ）</label>
+        <input type="text" id="qq-root" />
+        <label>导入已有 QQ JSON/JSONL 导出路径（推荐 macOS 使用）</label>
+        <input type="text" id="qq-import-path" placeholder="例：/path/to/qq_export_folder 或 chat.json" />
+        <div class="btns">
+          <button class="btn sm" onclick="probeQQ()">探测 QQ</button>
+          <button class="btn sm" onclick="decryptQQ()">QQ 直接解密</button>
+          <button class="btn pri sm" onclick="importQQ()">导入 QQ 导出</button>
+        </div>
+        <pre id="qq-out" style="margin-top:8px;max-height:130px">支持 chatlog-keeper / qqnt-export-macos / qq-chat-exporter 导出的 JSON 统一导入到 AppData/decrypted/qq/ 并同步至 MCP。</pre>
       </div>
     </div>
   </div>
 
-  <!-- 5. 设置与云端 -->
+  <!-- 5. 服务器（方式 A：填写字段 / 方式 B：导入配置文件） -->
   <div id="p-adv" class="panel">
     <div class="grid">
       <div class="card">
-        <h2>服务器与传输</h2>
+        <h2>方式 A · 填写字段连接任意服务器</h2>
+        <label>配置名称（用于保存与切换多台服务器）</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" id="a-prof-name" placeholder="例：我的ECS / 本地MCP" />
+          <select id="a-prof-select" onchange="selectServerProfile()" style="max-width:170px"><option value="">切换已存…</option></select>
+        </div>
         <label>服务器 Base URL</label>
-        <input type="text" id="a-url" placeholder="https://your-domain.example/wx-mcp" />
-        <label>管理员 Key (sk-wx-a-...，留空保留已存密钥)</label>
+        <input type="text" id="a-url" placeholder="https://your-domain.example/wx-mcp 或 http://127.0.0.1:8788" />
+        <label>管理员 / 写入 Key (sk-wx-a-...，留空保留已存密钥)</label>
         <input type="password" id="a-key" placeholder="sk-wx-a-..." />
         <div class="note" id="a-key-hint"></div>
         <label>通信密钥 X-Comm-Key (可选，留空保留已存密钥)</label>
@@ -707,21 +745,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </details>
         <div class="btns">
-          <button class="btn ok" onclick="saveCfg()">💾 保存设置</button>
+          <button class="btn ok" onclick="saveServerProfileManual()">💾 保存并连接</button>
           <button class="btn" onclick="refreshStatus()">测试连接</button>
         </div>
       </div>
 
       <div class="card">
+        <h2>方式 B · 导入 / 导出服务器配置文件</h2>
+        <div class="note">直接上传 <code>.json</code> 配置文件或粘贴 JSON 即可一键连接任意自建或本地 MCP 服务器。</div>
+        <div class="btns" style="margin-top:8px">
+          <input type="file" id="prof-file" accept=".json,application/json" style="display:none" onchange="handleProfileFile(this)" />
+          <button class="btn pri" onclick="document.getElementById('prof-file').click()">📂 选择 JSON 导入</button>
+          <button class="btn" onclick="exportServerProfile(false)">导出模板(不含密钥)</button>
+          <button class="btn" onclick="exportServerProfile(true)">导出完整配置</button>
+        </div>
+        <label>或直接粘贴配置文件 JSON</label>
+        <textarea id="prof-json-in" style="min-height:92px" placeholder='{"name":"本地MCP","base_url":"http://127.0.0.1:8788","admin_key":"sk-wx-a-..."}'></textarea>
+        <div class="btns"><button class="btn ok sm" onclick="importServerProfileText()">导入并连接</button></div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0">
         <h2>云端控制与只读 Key</h2>
         <label class="chk"><input type="checkbox" id="srv-media-en"> 允许服务器接收媒体上传</label>
         <div style="display:flex;gap:8px;align-items:end">
           <div style="flex:1"><label>媒体总配额 (MB)</label><input type="number" id="srv-media-quota" min="10" max="20480" value="1024" /></div>
           <button class="btn" onclick="saveSrvMedia()">更新配额</button>
         </div>
-        <label style="margin-top:12px">快速新建只读 MCP Key</label>
+        <label style="margin-top:10px">快速新建只读 MCP Key</label>
         <div style="display:flex;gap:8px"><input type="text" id="new-key-label" placeholder="例：claude / cursor"><button class="btn pri" onclick="createKey()">创建</button></div>
-        <pre id="key-out" style="margin-top:8px;max-height:110px">点击“刷新状态”查看 Key 列表</pre>
+        <pre id="key-out" style="margin-top:8px;max-height:90px">点击“刷新状态”查看 Key 列表</pre>
 
         <details class="fold danger-fold">
           <summary><span style="color:#fda4af">危险操作：删除云端数据</span></summary>
@@ -737,7 +788,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         <details class="fold">
           <summary><span>服务器实时状态 JSON</span></summary>
-          <pre id="srv-json" style="max-height:200px">等待刷新…</pre>
+          <pre id="srv-json" style="max-height:180px">等待刷新…</pre>
         </details>
       </div>
     </div>
@@ -813,6 +864,7 @@ function fillForm(cfg) {
   const s = cfg.scope, m = s.media_sync, r = cfg.redaction, l = cfg.local, sv = cfg.server;
   document.getElementById("s-priv").checked = !!s.include_private;
   document.getElementById("s-grp").checked = !!s.include_groups;
+  document.getElementById("quick-source").value = s.sync_sources || "wechat";
   document.getElementById("quick-scope").value = (s.include_private && s.include_groups) ? "both" : (s.include_groups ? "group" : "private");
   document.getElementById("s-off").checked = !!s.include_official;
   document.getElementById("s-sys").checked = !!s.include_system;
@@ -841,6 +893,20 @@ function fillForm(cfg) {
   document.getElementById("r-pseudo").checked = !!r.pseudonymize_contacts;
   document.getElementById("r-custom").value = (r.custom_terms || []).join("\n");
   document.getElementById("l-root").value = l.wechat_data_root || "";
+  document.getElementById("qq-root").value = l.qq_data_root || "";
+  document.getElementById("l-dec-mode").value = l.decrypt_mode || "incremental";
+  const me = l.media_extract || {};
+  document.getElementById("me-en").checked = !!me.enabled;
+  document.getElementById("me-img").checked = !!me.images;
+  document.getElementById("me-vid").checked = !!me.video;
+  document.getElementById("me-aud").checked = !!me.audio;
+  document.getElementById("me-doc").checked = !!me.documents;
+  document.getElementById("me-arc").checked = !!me.archives;
+  document.getElementById("me-oth").checked = !!me.other_files;
+  document.getElementById("a-prof-name").value = cfg.active_profile || "";
+  const pSel = document.getElementById("a-prof-select");
+  const profs = cfg.server_profiles || [];
+  pSel.innerHTML = `<option value="">切换已存 (${profs.length})…</option>` + profs.map(p => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
   document.getElementById("l-home").value = l.export_home || "";
   document.getElementById("l-dec").value = l.decrypted_dir || "";
   document.getElementById("l-acc").value = l.account_name || "";
@@ -890,6 +956,17 @@ function collectCfg() {
     },
     local: {
       wechat_data_root: document.getElementById("l-root").value.trim(),
+      qq_data_root: document.getElementById("qq-root").value.trim(),
+      decrypt_mode: document.getElementById("l-dec-mode").value || "incremental",
+      media_extract: {
+        enabled: document.getElementById("me-en").checked,
+        images: document.getElementById("me-img").checked,
+        video: document.getElementById("me-vid").checked,
+        audio: document.getElementById("me-aud").checked,
+        documents: document.getElementById("me-doc").checked,
+        archives: document.getElementById("me-arc").checked,
+        other_files: document.getElementById("me-oth").checked,
+      },
       export_home: document.getElementById("l-home").value.trim(),
       decrypted_dir: document.getElementById("l-dec").value.trim(),
       account_name: document.getElementById("l-acc").value.trim(),
@@ -902,6 +979,7 @@ function collectCfg() {
       snapshot_before_read: document.getElementById("a-snap").checked,
     },
     scope: {
+      sync_sources: document.getElementById("quick-source").value || "wechat",
       include_private: document.getElementById("s-priv").checked,
       include_groups: document.getElementById("s-grp").checked,
       include_official: document.getElementById("s-off").checked,
@@ -1216,6 +1294,10 @@ function syncQuickMode() {
   document.getElementById("a-mode").value = document.getElementById("quick-sync-mode").value;
 }
 
+function applyQuickSource() {
+  saveCfg();
+}
+
 function applyQuickScope() {
   const v = document.getElementById("quick-scope").value;
   document.getElementById("s-priv").checked = (v === "both" || v === "private");
@@ -1343,6 +1425,102 @@ async function runDecrypt(capture) {
     document.getElementById("dec-out").textContent = JSON.stringify(r, null, 2);
     toast(r.error || "解密启动失败");
   }
+}
+
+async function probeQQ() {
+  document.getElementById("qq-out").textContent = "正在探测 QQ NT 环境…";
+  const r = await api("/api/qq/probe", {});
+  document.getElementById("qq-out").textContent = JSON.stringify(r, null, 2);
+}
+
+async function decryptQQ() {
+  await saveCfg();
+  document.getElementById("qq-out").textContent = "正在调用 chatlog-keeper 解密 QQ NT…";
+  const r = await api("/api/qq/decrypt", { full: document.getElementById("l-dec-mode").value === "full" });
+  document.getElementById("qq-out").textContent = JSON.stringify(r, null, 2);
+  toast(r.ok ? "QQ 解密完成" : (r.error || "QQ 解密失败"));
+}
+
+async function importQQ() {
+  const sp = document.getElementById("qq-import-path").value.trim();
+  if (!sp) return toast("请先填入 QQ JSON/JSONL 导出路径");
+  document.getElementById("qq-out").textContent = "正在导入 QQ 导出数据…";
+  const r = await api("/api/qq/import", { path: sp });
+  document.getElementById("qq-out").textContent = JSON.stringify(r, null, 2);
+  toast(r.ok ? `已导入 QQ 消息 ${r.messages} 条` : (r.error || "导入失败"));
+}
+
+async function saveServerProfileManual() {
+  const prof = {
+    name: document.getElementById("a-prof-name").value.trim() || document.getElementById("a-url").value.trim(),
+    base_url: document.getElementById("a-url").value.trim(),
+    admin_key: document.getElementById("a-key").value.trim(),
+    comm_key: document.getElementById("a-comm-key").value.trim(),
+    verify_tls: document.getElementById("a-tls").checked,
+    enforce_server_redaction: document.getElementById("a-sred").checked,
+    sync_mode: document.getElementById("a-mode").value || "auto",
+    archive_threshold: Number(document.getElementById("a-arch-th").value) || 2000,
+    archive_chunk_messages: Number(document.getElementById("a-arch-chunk").value) || 25000,
+    batch_size: Number(document.getElementById("a-batch").value) || 300,
+    throttle_ms: Number(document.getElementById("a-throttle").value) || 50,
+    timeout_sec: Number(document.getElementById("a-timeout").value) || 30,
+  };
+  await saveCfg();
+  const r = await api("/api/server-profile/import", { profile: prof, keep_secrets: true });
+  if (r.ok) { fillForm(r.config); toast("已保存服务器配置并连接"); refreshStatus(); }
+  else toast("保存失败: " + (r.error || ""));
+}
+
+async function selectServerProfile() {
+  const name = document.getElementById("a-prof-select").value;
+  if (!name) return;
+  const r = await api("/api/server-profile/select", { name });
+  if (r.ok) { fillForm(r.config); toast("已切换服务器：" + name); refreshStatus(); }
+  else toast("切换失败: " + (r.error || ""));
+}
+
+function handleProfileFile(inp) {
+  const f = inp.files && inp.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    document.getElementById("prof-json-in").value = String(reader.result || "");
+    await importServerProfileText();
+    inp.value = "";
+  };
+  reader.readAsText(f, "utf-8");
+}
+
+async function importServerProfileText() {
+  const raw = document.getElementById("prof-json-in").value.trim();
+  if (!raw) return toast("请先选择 JSON 文件或粘贴配置");
+  let obj;
+  try { obj = JSON.parse(raw); } catch (e) { return toast("JSON 格式无效: " + e.message); }
+  const r = await api("/api/server-profile/import", { profile: obj, keep_secrets: false });
+  if (r.ok) {
+    fillForm(r.config);
+    toast("已导入服务器配置：" + (r.active_profile || ""));
+    refreshStatus();
+  } else {
+    toast("导入失败: " + (r.error || ""));
+  }
+}
+
+async function exportServerProfile(withSecrets) {
+  const r = await api("/api/server-profile/export", {
+    name: document.getElementById("a-prof-name").value.trim() || "default",
+    include_secrets: !!withSecrets,
+  });
+  if (!r.ok) return toast("导出失败");
+  const txt = JSON.stringify(r.profile, null, 2);
+  document.getElementById("prof-json-in").value = txt;
+  const blob = new Blob([txt], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "wechat-sync-server-profile.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast(withSecrets ? "已导出完整配置（请妥善保管密钥）" : "已导出脱敏配置模板");
 }
 
 async function scanBackupUI() {
@@ -1593,6 +1771,13 @@ def _merge_keep_secrets(old_cfg: dict[str, Any], incoming: dict[str, Any]) -> di
                 merged["scope"]["media_sync"].update(incoming[section]["media_sync"])
                 copy_s = {k: v for k, v in incoming[section].items() if k != "media_sync"}
                 merged["scope"].update(copy_s)
+            elif section == "local" and isinstance(incoming[section].get("media_extract"), dict):
+                merged["local"].setdefault("media_extract", {}).update(incoming[section]["media_extract"])
+                copy_l = {k: v for k, v in incoming[section].items() if k != "media_extract"}
+                for k, v in copy_l.items():
+                    if k == "key_hex" and not str(v or "").strip():
+                        continue
+                    merged["local"][k] = v
             else:
                 for k, v in incoming[section].items():
                     if section == "server" and k in ("admin_key", "comm_key") and not str(v or "").strip():
@@ -1889,6 +2074,41 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                     worker=_dec_worker,
                 )
                 self._reply_json(200 if ok else 409, payload)
+                return
+            if path == "/api/server-profile/import":
+                cfg = config.load_config()
+                try:
+                    config.apply_server_profile(cfg, body.get("profile") or {}, keep_existing_secrets=bool(body.get("keep_secrets", True)))
+                    config.save_config(cfg)
+                    self._reply_json(200, {"ok": True, "active_profile": cfg["active_profile"], "config": config.public_config_view(config.load_config())})
+                except Exception as exc:
+                    self._reply_json(400, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/server-profile/export":
+                cfg = config.load_config()
+                prof = config.export_server_profile(cfg, name=str(body.get("name") or "default"), include_secrets=bool(body.get("include_secrets", False)))
+                self._reply_json(200, {"ok": True, "profile": prof})
+                return
+            if path == "/api/server-profile/select":
+                cfg = config.load_config()
+                name = str(body.get("name") or "")
+                hit = next((p for p in (cfg.get("server_profiles") or []) if isinstance(p, dict) and p.get("name") == name), None)
+                if hit is None:
+                    self._reply_json(404, {"ok": False, "error": "未找到该服务器配置"})
+                    return
+                config.apply_server_profile(cfg, hit, keep_existing_secrets=True)
+                config.save_config(cfg)
+                self._reply_json(200, {"ok": True, "config": config.public_config_view(config.load_config())})
+                return
+            if path == "/api/qq/probe":
+                self._reply_json(200, qq_local.probe_qq(config.load_config()))
+                return
+            if path == "/api/qq/import":
+                self._reply_json(200, qq_local.import_qq_export(str(body.get("path") or "")))
+                return
+            if path == "/api/qq/decrypt":
+                cfg = config.load_config()
+                self._reply_json(200, qq_local.run_qq_decrypt(cfg, full=bool(body.get("full", False)), media_opts=cfg["local"].get("media_extract")))
                 return
             if path == "/api/backup/scan":
                 p = str(body.get("path") or "").strip()

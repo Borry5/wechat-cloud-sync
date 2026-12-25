@@ -365,6 +365,64 @@ class TestAssistantEndToEnd(unittest.TestCase):
             pkg_json = json.loads((self.base / "out_rmfh" / "packages" / "1735689600000-1798122427000.json").read_text(encoding="utf-8"))
             self.assertTrue(any("你好这是备份消息测试" in s for s in pkg_json["strings"]))
 
+    def test_server_profiles_media_extract_and_qq_sync(self) -> None:
+        import media_archive
+        import qq_local
+
+        # 1. Server profile export/import/validation
+        prof = config.export_server_profile(self.cfg, name="local-test", include_secrets=True)
+        self.assertEqual(prof["schema"], "wechat-cloud-sync.server-profile.v1")
+        cfg2 = config.default_config()
+        config.apply_server_profile(cfg2, {
+            "name": "alt-srv",
+            "url": f"http://127.0.0.1:{self.port}/mcp",
+            "key": self.admin_key,
+            "sync_mode": "archive",
+        })
+        self.assertEqual(cfg2["server"]["base_url"], f"http://127.0.0.1:{self.port}")
+        self.assertEqual(cfg2["active_profile"], "alt-srv")
+        with self.assertRaises(ValueError):
+            config.parse_server_profile({"base_url": "ftp://invalid"})
+
+        # 2. Optional incremental local media extraction
+        src_m = self.base / "media_src"
+        src_m.mkdir()
+        (src_m / "pic.jpg").write_bytes(b"\xff\xd8\xff" + b"0" * 100)
+        (src_m / "clip.mp4").write_bytes(b"mp4data")
+        (src_m / "doc.pdf").write_bytes(b"%PDF-1.4")
+        (src_m / "._pic.jpg").write_bytes(b"junk")
+        dst_m = self.base / "media_dst"
+        r1 = media_archive.extract_media_files([src_m], dst_m, {"enabled": True, "images": True, "video": True, "documents": False})
+        self.assertTrue(r1["ok"])
+        self.assertEqual((r1["copied"], r1["skipped"]), (2, 0))
+        self.assertTrue((dst_m / "images" / "pic.jpg").is_file())
+        self.assertTrue((dst_m / "video" / "clip.mp4").is_file())
+        self.assertFalse((dst_m / "documents" / "doc.pdf").exists())
+        r2 = media_archive.extract_media_files([src_m], dst_m, {"enabled": True, "images": True, "video": True})
+        self.assertEqual((r2["copied"], r2["skipped"]), (0, 2))
+
+        # 3. QQ export import & unified sync to MCP server
+        qq_json = self.base / "qq_sample.json"
+        qq_json.write_text(json.dumps({
+            "conversation": {"id": "123456", "name": "QQ好友", "type": "direct"},
+            "messages": [
+                {"timestamp": 1735689600, "is_send": True, "sender_name": "我", "content": "QQ 同步测试我方消息"},
+                {"timestamp": 1735689660, "is_send": False, "sender_name": "QQ好友", "content": "QQ 收到啦"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        qi = qq_local.import_qq_export(qq_json, account_name="acct1")
+        self.assertTrue(qi["ok"])
+        self.assertEqual((qi["messages"], qi["me_messages"]), (2, 1))
+
+        qq_cfg = json.loads(json.dumps(self.cfg))
+        qq_cfg["scope"]["sync_sources"] = "qq"
+        qq_cfg["local"]["decrypted_dir"] = ""
+        res_qq = sync_engine.run_sync(qq_cfg, dry_run=False, full_rescan=True)
+        self.assertTrue(res_qq["ok"])
+        self.assertEqual(res_qq["inserted"], 2)
+        row_q = self.state.conn.execute("SELECT msg_count, me_count, display_name FROM sessions WHERE session_id='qq:123456'").fetchone()
+        self.assertEqual((row_q["msg_count"], row_q["me_count"], row_q["display_name"]), (2, 1, "[QQ] QQ好友"))
+
 
 if __name__ == "__main__":
     unittest.main()

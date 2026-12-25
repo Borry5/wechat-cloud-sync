@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import qq_local
 import redaction
 import server_control
 import wechat_local
@@ -252,9 +253,18 @@ def run_sync(
     _step("prepare", "running", "检查解密库与配置")
     _upd(phase="preparing", phase_label="准备与校验", overall_pct=1.0, phase_pct=20.0, detail="正在检查本地已解密数据库与服务器配置…")
 
-    dec_dir = wechat_local.find_decrypted_dir(cfg)
-    if not dec_dir:
-        return {"ok": False, "error": "未找到已解密的微信数据库目录（请先在「解密 · 语音 · 提醒」或高级设置中配置 decrypted_dir / export_home）"}
+    sync_sources = str(scope_cfg.get("sync_sources") or "wechat").strip().lower()
+    if sync_sources not in ("wechat", "qq", "all"):
+        sync_sources = "wechat"
+    want_wechat = sync_sources in ("wechat", "all")
+    want_qq = sync_sources in ("qq", "all")
+
+    dec_dir = wechat_local.find_decrypted_dir(cfg) if want_wechat else None
+    qq_dirs = qq_local.find_qq_decrypted_dirs(cfg) if want_qq else []
+    if want_wechat and not dec_dir and not (want_qq and qq_dirs):
+        return {"ok": False, "error": "未找到已解密的微信数据库目录（请先在「解密」页配置 decrypted_dir 或执行解密）"}
+    if want_qq and not want_wechat and not qq_dirs:
+        return {"ok": False, "error": "未找到已解密或导入的 QQ 聊天记录（请先在「解密」页执行 QQ 解密或导入 QQ JSON）"}
 
     st = config.load_state()
     cursors = {} if full_rescan else dict(st.get("cursors") or {})
@@ -280,12 +290,13 @@ def run_sync(
         _log(f"模式：脱敏预演 (Dry-Run，不上传任何数据) · 脱敏：{redaction.policy_summary(red_pol)}")
     if not _HAS_JIEBA:
         _log("未检测到 jieba，已自动启用纯标准库二元分词", "warn")
-    _step("prepare", "done", f"解密库就绪 ({dec_dir.name})", 100.0)
+    prep_label = (f"微信({dec_dir.name})" if dec_dir else "") + (" + " if (dec_dir and qq_dirs) else "") + (f"QQ({len(qq_dirs)}账号)" if qq_dirs else "")
+    _step("prepare", "done", f"解密库就绪 ({prep_label})", 100.0)
     _check_cancel()
 
     snap_ctx = None
     read_dir = dec_dir
-    if use_snapshot:
+    if use_snapshot and dec_dir is not None:
         _step("snapshot", "running", "复制只读快照…", 0.0)
         _upd(phase="snapshot", phase_label="创建只读快照", overall_pct=2.0, phase_pct=0.0, detail="正在复制本地已解密数据库到临时只读快照（不触碰运行中的微信）…")
         _log("开始复制只读快照（反封号隔离读取）…")
@@ -449,12 +460,15 @@ def run_sync(
         whisper_map = wechat_local.load_whisper_cache(exp_home) if include_vt else {}
         if include_vt and whisper_map:
             _log(f"已加载本地 Whisper 缓存：{len(whisper_map):,} 条语音转写")
-        my_wxid = wechat_local.detect_my_wxid(read_dir, account_name=dec_dir.name)
-        contacts = wechat_local.load_contacts(read_dir)
-        allowed = filter_sessions(contacts, read_dir, cfg)
-        _log(f"当前账号：{my_wxid} · 联系人 {len(contacts):,} 个 · 符合范围规则会话上限 {len(allowed):,} 个")
-        if my_wxid.startswith("wx_sync_snap_"):
-            _log("警告：未能识别本机微信账号 wxid，收发方向标记可能异常！", "warn")
+        my_wxid = wechat_local.detect_my_wxid(read_dir, account_name=dec_dir.name) if (read_dir is not None and dec_dir is not None) else ""
+        contacts = wechat_local.load_contacts(read_dir) if read_dir is not None else {}
+        allowed = filter_sessions(contacts, read_dir, cfg) if read_dir is not None else set()
+        if read_dir is not None:
+            _log(f"当前微信账号：{my_wxid} · 联系人 {len(contacts):,} 个 · 符合范围规则会话上限 {len(allowed):,} 个")
+            if my_wxid.startswith("wx_sync_snap_"):
+                _log("警告：未能识别本机微信账号 wxid，收发方向标记可能异常！", "warn")
+        if qq_dirs:
+            _log(f"已纳入 QQ 解密目录：{len(qq_dirs)} 个账号")
 
         def _idx_cb(info: dict[str, Any]) -> None:
             tot_db = max(1, int(info["dbs_total"]))
@@ -475,18 +489,52 @@ def run_sync(
             )
 
         try:
-            plan = wechat_local.count_messages_plan(
-                read_dir,
-                my_wxid,
-                contacts,
-                allowed_sessions=allowed,
-                cursors=cursors,
-                date_from_ts=date_floor,
-                progress_cb=_idx_cb if job is not None else None,
-                cancel_event=job.cancel_event if job is not None else None,
+            plan = (
+                wechat_local.count_messages_plan(
+                    read_dir,
+                    my_wxid,
+                    contacts,
+                    allowed_sessions=allowed,
+                    cursors=cursors,
+                    date_from_ts=date_floor,
+                    progress_cb=_idx_cb if job is not None else None,
+                    cancel_event=job.cancel_event if job is not None else None,
+                )
+                if read_dir is not None
+                else {"dbs": [], "total_messages": 0, "matched_sessions": 0}
             )
+            if qq_dirs:
+                qq_msgs_est = 0
+                qq_sess_est = 0
+                for qd in qq_dirs:
+                    idx_p = qd / "index.json"
+                    if idx_p.is_file():
+                        try:
+                            qobj = json.loads(idx_p.read_text(encoding="utf-8"))
+                            qq_msgs_est += int(qobj.get("messages") or 0)
+                            qq_sess_est += int(qobj.get("sessions") or 0)
+                        except Exception:
+                            pass
+                plan["total_messages"] = int(plan["total_messages"]) + qq_msgs_est
+                plan["matched_sessions"] = int(plan["matched_sessions"]) + qq_sess_est
         except InterruptedError:
             return {"ok": False, "cancelled": True, "detail": "在统计会话阶段已安全停止。"}
+
+        def _iter_all(db_cb_fn: Any):
+            if read_dir is not None:
+                yield from wechat_local.iter_messages(
+                    read_dir,
+                    my_wxid,
+                    contacts,
+                    allowed_sessions=allowed,
+                    cursors=cursors,
+                    date_from_ts=date_floor,
+                    include_vt=include_vt,
+                    whisper_map=whisper_map,
+                    db_cb=db_cb_fn,
+                )
+            if qq_dirs:
+                yield from qq_local.iter_qq_messages(cfg, cursors=cursors, date_from_ts=date_floor, include_vt=include_vt)
 
         total_expected = int(plan["total_messages"])
         db_total_now = len(plan["dbs"])
@@ -569,17 +617,7 @@ def run_sync(
                     cur_db_label = f"{name} ({idx}/{tot})"
                     _log(f"正在脱敏打包分片 {name} ({idx}/{tot})")
 
-                for cmeta, msg in wechat_local.iter_messages(
-                    read_dir,
-                    my_wxid,
-                    contacts,
-                    allowed_sessions=allowed,
-                    cursors=cursors,
-                    date_from_ts=date_floor,
-                    include_vt=include_vt,
-                    whisper_map=whisper_map,
-                    db_cb=_db_cb_arch if job is not None else None,
-                ):
+                for cmeta, msg in _iter_all(_db_cb_arch if job is not None else None):
                     if job is not None and job.is_cancelled:
                         cancelled_mid_run = True
                         break
@@ -833,17 +871,7 @@ def run_sync(
                 _log(f"正在处理消息分片 {name} ({idx}/{tot})")
                 _emit_scan_progress(force=True)
 
-            for cmeta, msg in wechat_local.iter_messages(
-                read_dir,
-                my_wxid,
-                contacts,
-                allowed_sessions=allowed,
-                cursors=cursors,
-                date_from_ts=date_floor,
-                include_vt=include_vt,
-                whisper_map=whisper_map,
-                db_cb=_db_cb if job is not None else None,
-            ):
+            for cmeta, msg in _iter_all(_db_cb if job is not None else None):
                 if job is not None and job.is_cancelled:
                     cancelled_mid_run = True
                     break
@@ -972,7 +1000,8 @@ def run_sync(
         "cancelled": cancelled_mid_run,
         "dry_run": dry_run,
         "sync_mode": chosen_mode,
-        "decrypted_dir": str(dec_dir),
+        "decrypted_dir": str(dec_dir) if dec_dir else "",
+        "sync_sources": sync_sources,
         "elapsed_sec": elapsed,
         "jieba_enabled": _HAS_JIEBA,
         "redaction_summary": redaction.policy_summary(red_pol),

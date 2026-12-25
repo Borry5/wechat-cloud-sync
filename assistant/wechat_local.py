@@ -755,10 +755,34 @@ def run_decrypt_pipeline(
         rc, out = _run_streaming(args, env=env, log_cb=log_cb, cancel_event=cancel_event, tail_limit=2500)
     except InterruptedError:
         return {"ok": False, "cancelled": True, "method": "bridge_export"}
-    return {
+    result: dict[str, Any] = {
         "ok": rc == 0,
         "method": "bridge_export",
         "returncode": rc,
         "stdout": out,
         "stderr": "",
     }
+    media_opts = local.get("media_extract") or {}
+    if rc == 0 and media_opts.get("enabled"):
+        import config
+        import media_archive
+
+        src_dirs: list[Path] = []
+        if data_root and account:
+            acc_src = Path(data_root).expanduser() / account
+            if acc_src.is_dir():
+                src_dirs.append(acc_src / "msg" if (acc_src / "msg").is_dir() else acc_src)
+        if (exp_home / "exports").is_dir():
+            src_dirs.append(exp_home / "exports")
+        dest_acc = find_decrypted_dir(cfg) or (config.default_decrypted_root() / (account or "default"))
+        if phase_cb:
+            phase_cb("decrypt", "正在按勾选分类增量提取照片/视频/音频/文档到本地数据目录…")
+        result["media_extract"] = media_archive.extract_media_files(
+            src_dirs,
+            dest_acc / "media",
+            media_opts,
+            full=bool(local.get("decrypt_mode") == "full"),
+            log_cb=log_cb,
+            cancel_event=cancel_event,
+        )
+    return result

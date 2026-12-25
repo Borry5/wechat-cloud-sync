@@ -53,6 +53,10 @@ def default_decrypted_text_dir() -> Path:
     return default_config_dir() / "decrypted_text"
 
 
+def default_qq_decrypted_root() -> Path:
+    return default_decrypted_root() / "qq"
+
+
 def app_log_path() -> Path:
     if sys.platform == "darwin" and not os.environ.get("WX_SYNC_HOME"):
         return Path.home() / "Library" / "Logs" / APP_NAME_DIR / "app.log"
@@ -149,8 +153,15 @@ def default_config() -> dict[str, Any]:
             "archive_threshold": 2000,
             "archive_chunk_messages": 25000,
         },
+        "server_profiles": [],  # Saved reusable server endpoints (name/base_url/admin_key/comm_key/...)
+        "active_profile": "",
         "local": {
             "wechat_data_root": default_wechat_data_root(),
+            "qq_data_root": (
+                str(Path.home() / "Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ")
+                if sys.platform == "darwin"
+                else (str(Path.home() / "Documents/Tencent Files") if os.name == "nt" else str(Path.home() / ".config/QQ"))
+            ),
             "export_home": str(exp_home),
             "decrypted_dir": "",  # auto-detected under OS-standard app_data_dir/decrypted/<account> if blank
             "account_name": "",
@@ -164,8 +175,19 @@ def default_config() -> dict[str, Any]:
             "auto_stt_on_sync": False, # Whisper STT can be heavy; toggleable
             "snapshot_before_read": True,  # Anti-ban: copy DB files read-only before reading
             "skill_dir": str(Path.home() / ".gemini/config/skills/wechat-chat-export"),
+            "media_extract": {
+                "enabled": False,
+                "images": False,
+                "video": False,
+                "audio": False,
+                "documents": False,
+                "archives": False,
+                "other_files": False,
+                "max_file_mb": 50,
+            },
         },
         "scope": {
+            "sync_sources": "wechat",  # wechat | qq | all
             "include_private": True,
             "include_groups": False,
             "include_official": False,
@@ -268,6 +290,70 @@ def save_state(st: dict[str, Any]) -> Path:
     return p
 
 
+def export_server_profile(cfg: dict[str, Any], *, name: str = "default", include_secrets: bool = False) -> dict[str, Any]:
+    sv = cfg.get("server") or {}
+    return {
+        "schema": "wechat-cloud-sync.server-profile.v1",
+        "name": (name or cfg.get("active_profile") or "default").strip()[:64],
+        "base_url": str(sv.get("base_url") or "").rstrip("/"),
+        "admin_key": str(sv.get("admin_key") or "") if include_secrets else "",
+        "comm_key": str(sv.get("comm_key") or "") if include_secrets else "",
+        "verify_tls": bool(sv.get("verify_tls", True)),
+        "enforce_server_redaction": bool(sv.get("enforce_server_redaction", True)),
+        "sync_mode": str(sv.get("sync_mode") or "auto"),
+        "archive_threshold": int(sv.get("archive_threshold") or 2000),
+        "archive_chunk_messages": int(sv.get("archive_chunk_messages") or 25000),
+        "batch_size": int(sv.get("batch_size") or 300),
+        "throttle_ms": int(sv.get("throttle_ms") or 50),
+        "timeout_sec": int(sv.get("timeout_sec") or 30),
+    }
+
+
+def parse_server_profile(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validate & normalize an imported server profile JSON (supports nested `server` or flat fields)."""
+    src = raw.get("server") if isinstance(raw.get("server"), dict) else raw
+    url = str(src.get("base_url") or src.get("url") or src.get("server_url") or "").strip().rstrip("/")
+    if not url or not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("配置文件缺少有效的 base_url（必须以 http:// 或 https:// 开头）")
+    # Strip trailing /mcp if user pasted an MCP endpoint URL
+    if url.endswith("/mcp"):
+        url = url[:-4]
+    mode = str(src.get("sync_mode") or "auto").strip().lower()
+    if mode not in ("auto", "archive", "stream"):
+        mode = "auto"
+    return {
+        "name": str(raw.get("name") or src.get("name") or url).strip()[:64],
+        "base_url": url,
+        "admin_key": str(src.get("admin_key") or src.get("key") or src.get("api_key") or "").strip(),
+        "comm_key": str(src.get("comm_key") or src.get("x_comm_key") or "").strip(),
+        "verify_tls": bool(src.get("verify_tls", True)),
+        "enforce_server_redaction": bool(src.get("enforce_server_redaction", True)),
+        "sync_mode": mode,
+        "archive_threshold": max(100, int(src.get("archive_threshold") or 2000)),
+        "archive_chunk_messages": max(1000, min(int(src.get("archive_chunk_messages") or 25000), 40000)),
+        "batch_size": max(50, min(int(src.get("batch_size") or 300), 500)),
+        "throttle_ms": max(0, int(src.get("throttle_ms") or 50)),
+        "timeout_sec": max(5, min(int(src.get("timeout_sec") or 30), 180)),
+    }
+
+
+def apply_server_profile(cfg: dict[str, Any], profile: dict[str, Any], *, keep_existing_secrets: bool = True) -> dict[str, Any]:
+    norm = parse_server_profile(profile)
+    sv = cfg.setdefault("server", {})
+    sv["base_url"] = norm["base_url"]
+    if norm["admin_key"] or not keep_existing_secrets:
+        sv["admin_key"] = norm["admin_key"]
+    if norm["comm_key"] or not keep_existing_secrets:
+        sv["comm_key"] = norm["comm_key"]
+    for k in ("verify_tls", "enforce_server_redaction", "sync_mode", "archive_threshold", "archive_chunk_messages", "batch_size", "throttle_ms", "timeout_sec"):
+        sv[k] = norm[k]
+    profs = [p for p in (cfg.get("server_profiles") or []) if isinstance(p, dict) and p.get("name") != norm["name"]]
+    profs.insert(0, norm)
+    cfg["server_profiles"] = profs[:20]
+    cfg["active_profile"] = norm["name"]
+    return cfg
+
+
 def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
     """Mask admin key for display in Web UI payloads."""
     view = copy.deepcopy(cfg)
@@ -285,7 +371,20 @@ def public_config_view(cfg: dict[str, Any]) -> dict[str, Any]:
     view["paths"] = {
         "app_data_dir": str(default_config_dir()),
         "decrypted_root": str(default_decrypted_root()),
+        "qq_decrypted_root": str(default_qq_decrypted_root()),
         "decrypted_text_dir": str(default_decrypted_text_dir()),
         "log_path": str(app_log_path()),
     }
+    safe_profs = []
+    for p in view.get("server_profiles") or []:
+        if isinstance(p, dict):
+            safe_profs.append({
+                "name": str(p.get("name") or ""),
+                "base_url": str(p.get("base_url") or ""),
+                "has_admin_key": bool(p.get("admin_key")),
+                "has_comm_key": bool(p.get("comm_key")),
+                "verify_tls": bool(p.get("verify_tls", True)),
+                "sync_mode": str(p.get("sync_mode") or "auto"),
+            })
+    view["server_profiles"] = safe_profs
     return view

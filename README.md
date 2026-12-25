@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-Open-source, privacy-first **WeChat 4.x** local/cloud sync assistant, **read-only MCP server** (pure Python stdlib — runs **locally on `127.0.0.1:8788`** or self-hosted behind HTTPS), high-speed offline **SenseVoice Small INT8** ASR pipeline, and bundled **`wechat-chat-export` Agent Skill**.
+Open-source, privacy-first **WeChat 4.x & QQ NT** local/cloud sync assistant, **read-only MCP server** (pure Python stdlib — runs **locally on `127.0.0.1:8788`** or self-hosted behind HTTPS), high-speed offline **SenseVoice Small INT8** ASR pipeline, and bundled **`wechat-chat-export` Agent Skill**.
 
 ## Features
 
@@ -19,7 +19,10 @@ Open-source, privacy-first **WeChat 4.x** local/cloud sync assistant, **read-onl
     - `.xb` SQLite NAS/migration backups (`duyufansh2008/wx-backup-decrypt` algorithm): **automatic known-plaintext XOR key recovery** (+ IMEI/UIN & single-byte fallback) restoring text messages & voice entries to JSONL.
     - WeChat 4.x `xwechat_backup/` (`RMFH`/`RMFT` AES-GCM): full offline incremental package scanner + optional key-supplied AES-GCM decryption & `.tar.enc` media extraction (`--rmfh-key-hex`; honestly reports `key_required` when no session key is provided, never hooks live WeChat).
   - Standalone native macOS Universal (`arm64` + `x86_64`) `WKWebView` app (`WeChatCloudSync.app`), Windows/Linux `pywebview` or Edge/Chrome `--app=` window.
-  - Clean 5-tab UI: `同步 / AI 接入 / 范围与脱敏 / 解密与语音 / 设置与云端`.
+  - Clean 5-tab, two-stage UI: **`同步 / 解密 / 服务器 / AI 接入 / 范围与脱敏`**.
+    - **Stage 1 — Local Decrypt & Optional Media Archive (`解密`)**: Full or incremental decryption into OS-standard `<AppData>/decrypted/<source>/<account>/` (`wechat` / `qq`), plus optional local media extraction (`images`, `video`, `audio`, `documents`, `archives`, `other_files`) with `(size, mtime)` skip, per-file size cap, and `2 GB` free-disk floor (`cli.py media-extract`).
+    - **Stage 2 — Flexible Server Sync (`服务器` / `同步`)**: Connect to any compatible MCP server either by **manual fields + saved profile switcher** or by **importing/exporting a `wechat-cloud-sync.server-profile.v1` JSON profile** (`cli.py server-import` / `server-export`, secrets stripped by default unless `--include-secrets`), then sync `--source {wechat,qq,all}`.
+  - **QQ NT 9.x compatibility (`qq-probe` / `qq-decrypt` / `qq-import`)**: Reuses `chatlog-keeper` for Windows/Linux QQ NT decryption; on macOS (where `QQ.app` keeps Hardened Runtime), imports JSON/JSONL exports from `qqnt-export-macos` / `chatlog-keeper` / `qq-chat-exporter` into `<AppData>/decrypted/qq/<account>/` and merges into MCP under the `qq:` session namespace.
   - **High-speed offline ASR**: Default **`SenseVoice Small INT8` via `sherpa-onnx`** (parallel multi-worker CPU, pure-RAM SILK→PCM→float32 decoding, zero temp WAV files, auto-punctuated, zero subtitle hallucinations, **~63.8x realtime on Apple M4** vs `0.5–0.7 clips/s` with `whisper-cli`), auto-download & Whisper fallback.
   - **Text-only voice sync**: Transcribes local `media_*.db` voices and uploads **only transcript text** (zero audio files uploaded).
   - **Anti-ban offline-first reader**: Copies decrypted DBs read-only before scanning; never injects, hooks, or patches the running WeChat process.
@@ -85,11 +88,23 @@ What `--local` does:
 Then run the desktop assistant (`wechat-sync ui` or `/Applications/WeChatCloudSync.app`) or CLI to sync chats & voice transcripts locally:
 
 ```bash
-# Sync chat text (auto-selects chunked .tar.gz archive or streaming)
-python3 assistant/cli.py sync --mode auto
+# Sync chat text (auto-selects chunked .tar.gz archive or streaming; source: wechat | qq | all)
+python3 assistant/cli.py sync --mode auto --source all
 
 # Transcribe voices offline with SenseVoice INT8 and push transcripts only (no audio)
 python3 assistant/cli.py stt-sync --engine sensevoice --order private,group
+
+# Export / import server connection profiles (JSON, secrets omitted unless --include-secrets)
+python3 assistant/cli.py server-export --name my-server --out server-profile.json
+python3 assistant/cli.py server-import server-profile.json --test
+
+# Probe, decrypt (Windows/Linux), or import (macOS/cross-platform) QQ NT exports
+python3 assistant/cli.py qq-probe
+python3 assistant/cli.py qq-import ./qq_export.json --account default
+# python3 assistant/cli.py qq-decrypt [--full]
+
+# Incrementally archive selected local media categories into AppData/decrypted/
+python3 assistant/cli.py media-extract /path/to/source_media --dest /path/to/AppData/decrypted/wechat/acc/media --types images,video,audio,documents,archives
 ```
 
 ---
@@ -111,7 +126,7 @@ bash server/deploy.sh --rollback latest
 ## Build macOS Universal DMG
 
 ```bash
-bash packaging/build_macos_dmg.sh --version 1.5.0 --out-dir ~/Desktop --install-app
+bash packaging/build_macos_dmg.sh --version 1.7.0 --out-dir ~/Desktop --install-app
 ```
 
 ---
