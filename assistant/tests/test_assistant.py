@@ -506,6 +506,21 @@ class TestAssistantEndToEnd(unittest.TestCase):
         self.assertIsNotNone(trow)
         self.assertIn("otp", trow["sensitivity_tags"])
 
+    def test_permissions_probe_and_guidance(self) -> None:
+        import permissions
+
+        ok_dir = self.base / "wc_ok"
+        ok_dir.mkdir(parents=True, exist_ok=True)
+        cfg_p = json.loads(json.dumps(self.cfg))
+        cfg_p["local"]["wechat_data_root"] = str(ok_dir)
+        cfg_p["local"]["qq_data_root"] = str(self.base / "qq_missing")
+        res = permissions.check_permissions(cfg_p)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items"]["wechat"]["status"], "ok")
+        self.assertEqual(res["items"]["qq"]["status"], "missing")
+        self.assertIn("summary", res)
+        self.assertIn("guidance", res)
+
 
 if __name__ == "__main__":
     unittest.main()

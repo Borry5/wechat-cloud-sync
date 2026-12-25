@@ -27,6 +27,7 @@ import backup_restore  # noqa: E402
 import config  # noqa: E402
 import logger  # noqa: E402
 import media_archive  # noqa: E402
+import permissions  # noqa: E402
 import qq_local  # noqa: E402
 import redaction  # noqa: E402
 import scheduler  # noqa: E402
@@ -106,6 +107,7 @@ def _capabilities(cfg: dict[str, Any]) -> dict[str, Any]:
         "commands": {
             "capabilities": "List CLI commands, OS paths, and active policy (this manifest)",
             "status": "Show local decrypted DBs, STT engine, and server status",
+            "permissions": "Check local read/write access (WeChat, QQ, removable volumes) and print macOS Settings guidance",
             "diag": "Run full troubleshooting diagnostics (latency, logs, errors, redacted config)",
             "paths": "Show OS-standard app data & log directories",
             "logs": "Read/filter/clear structured events.jsonl or app.log (--tail, --level, --component, --app-log, --clear)",
@@ -227,6 +229,7 @@ def _run_diag(cfg: dict[str, Any]) -> dict[str, Any]:
         "paths": _capabilities(cfg)["paths"],
         "app": _app_probe(),
         "python": sys.executable,
+        "permissions": permissions.check_permissions(cfg),
         "local_decrypted_dir": str(wechat_local.find_decrypted_dir(cfg) or ""),
         "qq_probe": qq_local.probe_qq(cfg),
         "stt": voice_stt.stt_status(cfg),
@@ -261,6 +264,8 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("capabilities", help="Print JSON manifest of all CLI commands, paths & active settings")
+    p_perm = sub.add_parser("permissions", help="Check local WeChat/QQ/volume access permissions & macOS guidance")
+    p_perm.add_argument("--open", choices=["files", "fda"], default="", help="Open macOS Privacy settings pane")
     sub.add_parser("diag", help="Run full troubleshooting diagnostics with latency & recent errors")
 
     p_logs = sub.add_parser("logs", help="Read, filter, or clear structured events.jsonl / app.log")
@@ -402,6 +407,12 @@ def main() -> int:
     if args.cmd == "capabilities":
         _print_json(_capabilities(cfg))
         return 0
+    if args.cmd == "permissions":
+        pr = permissions.check_permissions(cfg)
+        if args.open:
+            pr["opened_pane"] = permissions.open_settings_pane(args.open)
+        _print_json(pr)
+        return 0 if pr.get("ok") else 2
     if args.cmd == "diag":
         _print_json(_run_diag(cfg))
         return 0
@@ -648,6 +659,7 @@ def main() -> int:
         dec = wechat_local.find_decrypted_dir(cfg)
         out = {
             "local_decrypted_dir": str(dec) if dec else None,
+            "permissions": permissions.check_permissions(cfg),
             "qq": qq_local.probe_qq(cfg),
             "app": _app_probe(),
             "stt": voice_stt.stt_status(cfg),
@@ -661,6 +673,8 @@ def main() -> int:
         return 0
     if args.cmd == "decrypt":
         res = wechat_local.run_decrypt_pipeline(cfg, allow_key_capture=args.capture_key)
+        if not res.get("ok") and ("Operation not permitted" in str(res.get("stdout") or "") or "PermissionError" in str(res.get("stdout") or "")):
+            res["permissions"] = permissions.check_permissions(cfg)
         _print_json(res)
         return 0 if res.get("ok") else 1
     if args.cmd == "transcribe":

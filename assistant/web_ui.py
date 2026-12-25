@@ -20,6 +20,7 @@ import backup_restore
 import config
 import jobs
 import media_archive
+import permissions
 import qq_local
 import redaction
 import scheduler
@@ -342,6 +343,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <!-- 1. 同步（极简主视图） -->
   <div id="p-overview" class="panel active">
+    <div id="perm-banner" class="card hide" style="border-color:rgba(251,191,36,.5);background:rgba(120,53,15,.16);margin-bottom:14px;padding:12px 16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div>
+          <div style="font-weight:600;color:#fbbf24" id="perm-banner-title">需要授权本机访问权限</div>
+          <div class="note" id="perm-banner-desc" style="margin-top:4px;color:#fde68a"></div>
+        </div>
+        <div class="btns" style="margin:0">
+          <button class="btn sm pri" onclick="openPermSettings('files')">打开「文件与文件夹」</button>
+          <button class="btn sm" onclick="openPermSettings('fda')">打开「完全磁盘访问」</button>
+          <button class="btn sm" onclick="refreshPermissions()">重新检测</button>
+        </div>
+      </div>
+    </div>
     <div class="kpis">
       <div class="kpi"><div class="v" id="k-dec">-</div><div class="l">本地解密库</div><div class="sub" id="k-dec-sub">-</div></div>
       <div class="kpi"><div class="v" id="k-srv">-</div><div class="l">云端连通性</div><div class="sub" id="k-srv-sub">-</div></div>
@@ -623,6 +637,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <!-- 4. 解密与语音 -->
   <div id="p-decrypt" class="panel">
+    <div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <h2 style="margin:0">本机数据访问权限自检</h2>
+        <div class="btns" style="margin:0">
+          <button class="btn sm" onclick="refreshPermissions()">重新检测</button>
+          <button class="btn sm pri" onclick="openPermSettings('files')">打开「文件与文件夹」</button>
+          <button class="btn sm" onclick="openPermSettings('fda')">完全磁盘访问权限</button>
+        </div>
+      </div>
+      <div id="perm-pills" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
+      <div class="note" id="perm-guide" style="margin-top:8px"></div>
+    </div>
     <div class="grid">
       <div class="card">
         <h2>微信本地解密与媒体落盘</h2>
@@ -1779,9 +1805,40 @@ async function refreshAuthCenter() {
   } catch (_) {}
 }
 
+async function refreshPermissions() {
+  try {
+    const r = await api("/api/permissions");
+    if (!r || !r.items) return;
+    const labels = { wechat: "微信容器", qq: "QQ 容器", removable_volumes: "可移除宗卷", app_data: "应用数据目录" };
+    const statusTxt = { ok: "可读", denied: "无权限", missing: "未检测到", not_applicable: "不适用", error: "异常" };
+    const pills = Object.entries(r.items).map(([k, v]) => {
+      const ok = v.status === "ok" || v.status === "not_applicable";
+      const cls = v.status === "denied" ? "color:#fbbf24;border-color:rgba(251,191,36,.45)" : (ok ? "color:#34d399;border-color:rgba(52,211,153,.4)" : "color:#94a3b8");
+      return `<span class="badge" style="${cls}">${esc(labels[k] || k)}：${esc(statusTxt[v.status] || v.status)}</span>`;
+    }).join("");
+    document.getElementById("perm-pills").innerHTML = pills;
+    document.getElementById("perm-guide").textContent = r.guidance || r.summary || "";
+    const banner = document.getElementById("perm-banner");
+    if (!r.ok) {
+      banner.classList.remove("hide");
+      document.getElementById("perm-banner-title").textContent = "⚠️ " + (r.summary || "缺少本机数据访问权限");
+      document.getElementById("perm-banner-desc").textContent = r.guidance || "";
+    } else {
+      banner.classList.add("hide");
+    }
+  } catch (_) {}
+}
+
+async function openPermSettings(pane) {
+  const r = await api("/api/open-settings", { pane });
+  if (r && r.ok) toast("已打开系统设置，请开启对应开关后重启助手");
+  else toast("当前平台不支持自动打开或失败: " + ((r && r.error) || ""));
+}
+
 (async () => {
   const r = await api("/api/config");
   fillForm(r.config);
+  refreshPermissions();
   refreshStatus();
   pollJob();
 })();
@@ -1946,6 +2003,9 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 return
             if path == "/api/config":
                 self._reply_json(200, {"ok": True, "config": config.public_config_view(config.load_config())})
+                return
+            if path == "/api/permissions":
+                self._reply_json(200, permissions.check_permissions(config.load_config()))
                 return
             if path == "/api/jobs/current":
                 qs = parse_qs(parsed.query)
@@ -2130,6 +2190,9 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 return
             if path == "/api/qq/probe":
                 self._reply_json(200, qq_local.probe_qq(config.load_config()))
+                return
+            if path == "/api/open-settings":
+                self._reply_json(200, permissions.open_settings_pane(str(body.get("pane") or "files")))
                 return
             if path == "/api/qq/import":
                 self._reply_json(200, qq_local.import_qq_export(str(body.get("path") or "")))
