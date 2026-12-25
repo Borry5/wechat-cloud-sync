@@ -28,6 +28,9 @@ def events_log_path() -> Path:
     return log_dir() / "events.jsonl"
 
 
+_SENSITIVE_KEY_RE = re.compile(r"(?:^|_)(?:admin_key|comm_key|read_key|api_key|key_hex|password|passwd|secret|token|auth)$")
+
+
 def _scrub(val: Any) -> Any:
     if isinstance(val, str):
         return _SECRET_SCRUB_RE.sub("[REDACTED]", val)
@@ -35,7 +38,7 @@ def _scrub(val: Any) -> Any:
         out: dict[str, Any] = {}
         for k, v in val.items():
             kl = str(k).lower()
-            if any(s in kl for s in ("admin_key", "comm_key", "read_key", "api_key", "password", "secret", "token", "key_hex")):
+            if _SENSITIVE_KEY_RE.search(kl):
                 out[str(k)] = "***" if v else ""
             else:
                 out[str(k)] = _scrub(v)

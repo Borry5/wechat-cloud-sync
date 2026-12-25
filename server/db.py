@@ -290,6 +290,7 @@ def upsert_batch(
     moment = int(time.time()) if now is None else now
     server_policy = get_redaction_policy(conn)
     touched_sessions: set[str] = set()
+    changed_sessions: set[str] = set()
 
     if isinstance(session, dict) and str(session.get("session_id") or "").strip():
         sid = str(session["session_id"]).strip()[:128]
@@ -401,6 +402,7 @@ def upsert_batch(
             )
             _sync_fts_row(conn, int(cur.lastrowid), tokens, content, voice_transcript)
             inserted += 1
+            changed_sessions.add(sid)
         elif existing["content_hash"] != chash or existing["msg_uid"] != msg_uid:
             row_id = int(existing["id"])
             keep_vsrc = (
@@ -426,10 +428,11 @@ def upsert_batch(
             )
             _sync_fts_row(conn, row_id, tokens, content, voice_transcript)
             updated += 1
+            changed_sessions.add(sid)
         else:
             skipped += 1
 
-    recompute_session_stats(conn, touched_sessions)
+    recompute_session_stats(conn, changed_sessions)
     _set_meta(conn, "last_sync_at", str(moment))
     if inserted or updated:
         if _get_meta(conn, "cached_vt_count", "") != "" or _get_meta(conn, "cached_red_hits", "") != "":
@@ -475,6 +478,7 @@ def upsert_archive(
     moment = int(time.time()) if now is None else now
     server_policy = get_redaction_policy(conn)
     touched_sessions: set[str] = set()
+    changed_sessions: set[str] = set()
     inserted = 0
     updated = 0
     skipped = 0
@@ -641,6 +645,7 @@ def upsert_archive(
                     )
                     _sync_fts_row(conn, int(cur.lastrowid), tokens, content, voice_transcript)
                     inserted += 1
+                    changed_sessions.add(sid)
                 elif existing["content_hash"] != chash or existing["msg_uid"] != msg_uid:
                     row_id = int(existing["id"])
                     keep_vsrc = (
@@ -666,6 +671,7 @@ def upsert_archive(
                     )
                     _sync_fts_row(conn, row_id, tokens, content, voice_transcript)
                     updated += 1
+                    changed_sessions.add(sid)
                 else:
                     skipped += 1
     except StoreError:
@@ -674,7 +680,7 @@ def upsert_archive(
         conn.rollback()
         raise StoreError("bad_archive", f"invalid tar.gz archive: {exc}", 400) from exc
 
-    recompute_session_stats(conn, touched_sessions)
+    recompute_session_stats(conn, changed_sessions)
     _set_meta(conn, "last_sync_at", str(moment))
     if inserted or updated:
         if _get_meta(conn, "cached_vt_count", "") != "" or _get_meta(conn, "cached_red_hits", "") != "":
