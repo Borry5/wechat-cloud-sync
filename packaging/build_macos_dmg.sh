@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build WeChatCloudSync.app (ad-hoc signed, zero personal data bundled) and optional DMG installer.
+# Build WeChatCloudSync.app (ad-hoc signed, zero personal data bundled) and optional DMG installer (defaults to temp dir, no Desktop output or .sha256 file).
 # Usage:
-#   bash packaging/build_macos_dmg.sh [--version 1.0.0] [--out-dir ~/Desktop] [--install-app] [--no-dmg]
+#   bash packaging/build_macos_dmg.sh [--version 1.0.0] [--out-dir DIR] [--install-app] [--no-dmg]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="1.8.2"
-OUT_DIR="${HOME}/Desktop"
+DEFAULT_OUT_DIR="${TMPDIR:-/tmp}/WeChatCloudSync-dist"
+OUT_DIR="$DEFAULT_OUT_DIR"
 INSTALL_APP=0
 MAKE_DMG=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="${2:-1.0.0}"; shift 2 ;;
-    --out-dir) OUT_DIR="${2:-$HOME/Desktop}"; shift 2 ;;
+    --out-dir) OUT_DIR="${2:-$DEFAULT_OUT_DIR}"; shift 2 ;;
     --install-app) INSTALL_APP=1; shift ;;
     --no-dmg) MAKE_DMG=0; shift ;;
     -h|--help) echo "Usage: $0 [--version VER] [--out-dir DIR] [--install-app] [--no-dmg]"; exit 0 ;;
@@ -169,12 +170,11 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
    gh api repos/Borry5/wechat-cloud-sync/contents/install.sh -H "Accept: application/vnd.github.raw" | bash
 TXT
   DMG_PATH="$OUT_DIR/${APP_NAME}-${VERSION}.dmg"
-  rm -f "$DMG_PATH" "${DMG_PATH}.sha256"
+  rm -f "$DMG_PATH"
   hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_PATH" >/dev/null
-  shasum -a 256 "$DMG_PATH" > "${DMG_PATH}.sha256"
   echo "==> [5/5] Done!"
   echo "DMG: $DMG_PATH"
-  cat "${DMG_PATH}.sha256"
+  shasum -a 256 "$DMG_PATH"
 else
   echo "==> [5/5] App built (no DMG requested)."
 fi

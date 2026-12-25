@@ -147,8 +147,10 @@ bash server/deploy.sh --rollback latest
 ## Build macOS Universal DMG
 
 ```bash
-bash packaging/build_macos_dmg.sh --version 1.8.1 --out-dir ~/Desktop --install-app
+bash packaging/build_macos_dmg.sh --version 1.8.1 --install-app
 ```
+
+*(Outputs to `${TMPDIR:-/tmp}/WeChatCloudSync-dist/` by default and prints SHA-256 to stdout without saving a `.sha256` file.)*
 
 ---
 
