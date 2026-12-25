@@ -473,6 +473,39 @@ class TestAssistantEndToEnd(unittest.TestCase):
         infos = logger.read_events(tail=10, component="cli")
         self.assertEqual(infos[0]["data"]["admin_key"], "***")
 
+        # 4. export_local_text honors local_storage_mode='drop' and 'redact'
+        exp_drop = self.base / "exp_drop"
+        r_drop = sync_engine.export_local_text(
+            {**drop_cfg, "redaction": {**drop_cfg["redaction"], "local_storage_mode": "drop"}},
+            exp_drop,
+            source="qq",
+        )
+        self.assertTrue(r_drop["ok"])
+        self.assertEqual(r_drop["sensitive_dropped"], 1)
+        exp_red = self.base / "exp_red"
+        r_red = sync_engine.export_local_text(
+            {**drop_cfg, "redaction": {**drop_cfg["redaction"], "local_storage_mode": "redact"}},
+            exp_red,
+            source="qq",
+        )
+        self.assertTrue(r_red["ok"])
+        self.assertEqual(r_red["sensitive_dropped"], 0)
+        self.assertEqual(r_red["sensitive_flagged"], 1)
+        jtext = next((exp_red / "sessions").glob("*.jsonl")).read_text(encoding="utf-8")
+        self.assertNotIn("482910", jtext)
+        self.assertIn("otp", jtext)
+
+        # 5. Cloud DB persists sensitivity_tags when cloud_sync_mode='allow' or 'redact'
+        tag_cfg = json.loads(json.dumps(self.cfg))
+        tag_cfg["scope"]["sync_sources"] = "qq"
+        tag_cfg["local"]["decrypted_dir"] = ""
+        tag_cfg["redaction"] = {**tag_cfg.get("redaction", {}), "enabled": True, "level": "high_risk", "cloud_sync_mode": "redact", "context_detect": True, "auto_tag": True}
+        r_tag = sync_engine.run_sync(tag_cfg, dry_run=False, full_rescan=True)
+        self.assertTrue(r_tag["ok"])
+        trow = self.state.conn.execute("SELECT sensitivity_tags FROM messages WHERE session_id='qq:778899' AND content LIKE '%脱敏%'").fetchone()
+        self.assertIsNotNone(trow)
+        self.assertIn("otp", trow["sensitivity_tags"])
+
 
 if __name__ == "__main__":
     unittest.main()

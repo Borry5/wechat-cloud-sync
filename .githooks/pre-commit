@@ -1,0 +1,76 @@
+#!/bin/sh
+# Pre-commit privacy & secret guard (adapted from misaka10013/voice-logger, MIT).
+# Enable once per clone:
+#   git config core.hooksPath .githooks
+#   cp .privcheck-words.example .privcheck-words   # optional, gitignored
+set -u
+
+TOP=$(git rev-parse --show-toplevel)
+cd "$TOP" || exit 1
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$STAGED" ] && exit 0
+
+fail=0
+hr() { printf '%s\n' "--------------------------------------------------------------"; }
+
+# 1. Disallowed binary / DB / audio / model / local-data files
+BAD=$(printf '%s\n' "$STAGED" | grep -iE \
+  '\.(db|db-wal|db-shm|sqlite|wav|m4a|mp3|amr|opus|flac|silk|pcm|onnx|tflite|pt|bin|jks|keystore|dmg|app)$' \
+  || true)
+BADPATH=$(printf '%s\n' "$STAGED" | grep -iE \
+  '(^|/)(local_data|decrypted|decrypted_text|models|\.dbg|_backup)/|(^|/)\.env$|(^|/)\.deploy\.env$|(^|/)\.privcheck-words$|(^|/)config\.json$' \
+  || true)
+
+if [ -n "$BAD$BADPATH" ]; then
+  hr
+  printf 'Blocked sensitive/binary paths from commit:\n'
+  printf '%s\n%s\n' "$BAD" "$BADPATH" | sed '/^$/d' | sed 's/^/  - /'
+  fail=1
+fi
+
+# 2. Max single-file size (20 MB)
+MAX_BYTES=$((20 * 1024 * 1024))
+for f in $STAGED; do
+  [ -f "$f" ] || continue
+  sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+  if [ "$sz" -gt "$MAX_BYTES" ]; then
+    hr
+    printf 'Blocked oversized file (>20MB): %s (%s bytes)\n' "$f" "$sz"
+    fail=1
+  fi
+done
+
+# 3. Added lines secret scan
+ADDED=$(git diff --cached -U0 --diff-filter=ACM | grep -E '^\+[^+]' || true)
+SECHIT=$(printf '%s\n' "$ADDED" | grep -nE \
+  'sk-wx-[A-Za-z0-9_-]{12,}|wx_comm_[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' \
+  || true)
+if [ -n "$SECHIT" ]; then
+  hr
+  printf 'Blocked suspected plaintext secret in staged diff:\n'
+  printf '%s\n' "$SECHIT" | head -n 10
+  fail=1
+fi
+
+# 4. External gitignored word list (.privcheck-words)
+if [ -f ".privcheck-words" ]; then
+  while IFS= read -r word || [ -n "$word" ]; do
+    case "$word" in
+      ""|\#*) continue ;;
+    esac
+    if printf '%s\n' "$ADDED" | grep -Fq "$word"; then
+      hr
+      printf 'Blocked staged diff matching private term from .privcheck-words\n'
+      fail=1
+      break
+    fi
+  done < ".privcheck-words"
+fi
+
+if [ "$fail" -ne 0 ]; then
+  hr
+  printf 'Commit aborted. Remove sensitive items or verify before retrying.\n'
+  exit 1
+fi
+exit 0

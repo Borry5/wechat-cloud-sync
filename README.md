@@ -8,7 +8,9 @@ Open-source, privacy-first **WeChat 4.x & QQ NT** local/cloud sync assistant, **
 
 - **`server/` — Independent Read-Only MCP Server (Pure Python 3.10+ stdlib)**:
   - Runs **100% locally** (`python3 server/server.py --local`) or self-hosted behind Caddy/Nginx HTTPS.
-  - `POST /mcp` — Read-only Streamable HTTP JSON-RPC MCP (`chat_whoami`, `chat_overview`, `chat_list_sessions`, `chat_timeline`, `chat_stats`, `chat_search`, `chat_messages`, `chat_context`).
+  - `POST /mcp` — Read-only Streamable HTTP JSON-RPC MCP (`chat_whoami`, `chat_overview`, `chat_list_sessions`, `chat_timeline`, `chat_day_log`, `chat_stats`, `chat_search`, `chat_messages`, `chat_context`).
+    - Same read-only Key accesses **both WeChat & QQ (`qq:` prefix)** with `source` metadata and optional `source: "wechat" | "qq"` filtering.
+    - Supports `format: "md" | "json"` (Markdown saves 40–60% tokens), fuzzy `resolve_session()` (returning candidate lists on 404), cross-session `chat_day_log(from, to)`, and persisted `sensitivity_tags` filtering.
   - **OAuth 2.1 + API Key Auth** — RFC 9728 / RFC 8414 / RFC 7591 DCR + PKCE S256 + 6-digit pairing codes + SHA-256 hashed API Keys (`sk-wx-r-...`).
   - `POST /ingest/batch` & `POST /ingest/archive` — Idempotent incremental sync and chunked `.tar.gz` archive upload (with path-traversal and zip-bomb guards).
   - `POST /ingest/media` — Optional media storage (disabled by default).
@@ -26,7 +28,8 @@ Open-source, privacy-first **WeChat 4.x & QQ NT** local/cloud sync assistant, **
   - **High-speed offline ASR**: Default **`SenseVoice Small INT8` via `sherpa-onnx`** (parallel multi-worker CPU, pure-RAM SILK→PCM→float32 decoding, zero temp WAV files, auto-punctuated, zero subtitle hallucinations, **~63.8x realtime on Apple M4** vs `0.5–0.7 clips/s` with `whisper-cli`), auto-download & Whisper fallback.
   - **Text-only voice sync**: Transcribes local `media_*.db` voices and uploads **only transcript text** (zero audio files uploaded).
   - **Anti-ban offline-first reader**: Copies decrypted DBs read-only before scanning; never injects, hooks, or patches the running WeChat process.
-  - **Granular redaction engine**: `none` / `credentials_only` / `high_risk` / `strict_with_pseudonyms` with dry-run preview.
+  - **Fast regex + context sensitive-info engine (`sensitive scan` / `policy`)**: Single-pass prefilters + 3-message sliding context window (`~28.8 ms` / 5,000 msgs), automatic tag annotation (`credential`, `otp`, `id_card`, `bank_card`, `phone`, `address`, `context_secret`, etc.), and **separate local vs cloud switches** (`local_storage_mode: raw|redact|drop`, `cloud_sync_mode: allow|redact|drop`).
+  - **Agent-friendly CLI (`wechat-sync`) & structured rotating logs**: Ready for Codex / WorkBuddy / Antigravity (`capabilities`, `diag`, `logs`, `config`, `server`, `app`, `sensitive`, `export-text`, `sync --text-only --profile`), with secret-scrubbing rotating `events.jsonl` (`5 MB × 3`, `0600`).
 - **`skills/wechat-chat-export/` — Bundled Cross-Platform Agent Skill**:
   - Updated mirror of [`Borry5/wechat-chat-export-skill`](https://github.com/Borry5/wechat-chat-export-skill) (Windows / macOS / Linux decrypt, export, SenseVoice/Whisper ASR, trend analysis, and MCP integration).
 
@@ -105,6 +108,24 @@ python3 assistant/cli.py qq-import ./qq_export.json --account default
 
 # Incrementally archive selected local media categories into AppData/decrypted/
 python3 assistant/cli.py media-extract /path/to/source_media --dest /path/to/AppData/decrypted/wechat/acc/media --types images,video,audio,documents,archives
+
+# Agent control, diagnostics, logs & context-aware sensitive policy
+wechat-sync capabilities
+wechat-sync diag
+wechat-sync logs --tail 30 --level error
+wechat-sync server test
+wechat-sync app status
+wechat-sync sensitive scan --source all --limit 10000
+wechat-sync sensitive policy --local raw --cloud redact --context on --auto-tag on
+wechat-sync sync --source all --text-only --mode auto --profile
+wechat-sync export-text --source all
+```
+
+### Enable Privacy Pre-Commit Guard (Recommended for Forks)
+
+```bash
+git config core.hooksPath .githooks
+cp .privcheck-words.example .privcheck-words  # optional, gitignored
 ```
 
 ---
@@ -126,7 +147,7 @@ bash server/deploy.sh --rollback latest
 ## Build macOS Universal DMG
 
 ```bash
-bash packaging/build_macos_dmg.sh --version 1.7.0 --out-dir ~/Desktop --install-app
+bash packaging/build_macos_dmg.sh --version 1.8.1 --out-dir ~/Desktop --install-app
 ```
 
 ---

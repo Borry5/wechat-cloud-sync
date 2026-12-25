@@ -155,6 +155,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     }
     for k, v in defaults.items():
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (k, v))
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "sensitivity_tags" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN sensitivity_tags TEXT NOT NULL DEFAULT ''")
     conn.commit()
 
 
@@ -347,6 +350,7 @@ def upsert_batch(
         tokens = str(item.get("tokens") or "")[:MAX_TOKENS_CHARS]
         client_red_level = str(item.get("redaction_level") or "none").strip()[:32]
         red_hits = int(item.get("redacted_hits") or 0)
+        sens_tags = _norm_tags(item.get("sensitivity_tags"))
         has_media = 1 if item.get("has_media") else 0
         media_id = str(item.get("media_id") or "").strip()[:64] or None
 
@@ -361,7 +365,7 @@ def upsert_batch(
 
         total_redacted_hits += red_hits
         day, ym, hour = _time_fields(ct)
-        chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id, is_send, sender_id, sender_name)
+        chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id, is_send, sender_id, sender_name) + (f"\x1f{sens_tags}" if sens_tags else "")
 
         # Ensure session row exists even when session metadata wasn't passed separately
         if sid not in touched_sessions:
@@ -388,15 +392,15 @@ def upsert_batch(
                   session_id, msg_uid, local_id, server_id, create_time, day, ym, hour,
                   sender_id, sender_name, is_send, local_type, type_name,
                   content, voice_transcript, voice_source, voice_duration_sec,
-                  tokens, redaction_level, redacted_hits, has_media, media_id,
+                  tokens, redaction_level, redacted_hits, sensitivity_tags, has_media, media_id,
                   content_hash, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid, msg_uid, local_id, server_id, ct, day, ym, hour,
                     sender_id, sender_name, is_send, local_type, type_name,
                     content, voice_transcript, voice_source, voice_dur,
-                    tokens, client_red_level, red_hits, has_media, media_id,
+                    tokens, client_red_level, red_hits, sens_tags, has_media, media_id,
                     chash, moment,
                 ),
             )
@@ -415,14 +419,14 @@ def upsert_batch(
                 UPDATE messages SET
                   msg_uid = ?, sender_id = ?, sender_name = ?, is_send = ?,
                   content = ?, voice_transcript = ?, voice_source = ?, voice_duration_sec = ?,
-                  tokens = ?, redaction_level = ?, redacted_hits = ?,
+                  tokens = ?, redaction_level = ?, redacted_hits = ?, sensitivity_tags = ?,
                   has_media = ?, media_id = ?, content_hash = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     msg_uid, sender_id, sender_name, is_send,
                     content, voice_transcript, keep_vsrc, voice_dur,
-                    tokens, client_red_level, red_hits,
+                    tokens, client_red_level, red_hits, sens_tags,
                     has_media, media_id, chash, moment, row_id,
                 ),
             )
@@ -594,6 +598,7 @@ def upsert_archive(
                 tokens = str(item.get("tokens") or "")[:MAX_TOKENS_CHARS]
                 client_red_level = str(item.get("redaction_level") or "none").strip()[:32]
                 red_hits = int(item.get("redacted_hits") or 0)
+                sens_tags = _norm_tags(item.get("sensitivity_tags"))
                 has_media = 1 if item.get("has_media") else 0
                 media_id = str(item.get("media_id") or "").strip()[:64] or None
 
@@ -608,7 +613,7 @@ def upsert_archive(
 
                 total_redacted_hits += red_hits
                 day, ym, hour = _time_fields(ct)
-                chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id, is_send, sender_id, sender_name)
+                chash = _content_hash(content, voice_transcript, tokens, client_red_level, has_media, media_id, is_send, sender_id, sender_name) + (f"\x1f{sens_tags}" if sens_tags else "")
 
                 if sid not in touched_sessions:
                     conn.execute("INSERT OR IGNORE INTO sessions(session_id, display_name, updated_at) VALUES (?, ?, ?)", (sid, sid, moment))
@@ -631,15 +636,15 @@ def upsert_archive(
                           session_id, msg_uid, local_id, server_id, create_time, day, ym, hour,
                           sender_id, sender_name, is_send, local_type, type_name,
                           content, voice_transcript, voice_source, voice_duration_sec,
-                          tokens, redaction_level, redacted_hits, has_media, media_id,
+                          tokens, redaction_level, redacted_hits, sensitivity_tags, has_media, media_id,
                           content_hash, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             sid, msg_uid, local_id, server_id, ct, day, ym, hour,
                             sender_id, sender_name, is_send, local_type, type_name,
                             content, voice_transcript, voice_source, voice_dur,
-                            tokens, client_red_level, red_hits, has_media, media_id,
+                            tokens, client_red_level, red_hits, sens_tags, has_media, media_id,
                             chash, moment,
                         ),
                     )
@@ -658,14 +663,14 @@ def upsert_archive(
                         UPDATE messages SET
                           msg_uid = ?, sender_id = ?, sender_name = ?, is_send = ?,
                           content = ?, voice_transcript = ?, voice_source = ?, voice_duration_sec = ?,
-                          tokens = ?, redaction_level = ?, redacted_hits = ?,
+                          tokens = ?, redaction_level = ?, redacted_hits = ?, sensitivity_tags = ?,
                           has_media = ?, media_id = ?, content_hash = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (
                             msg_uid, sender_id, sender_name, is_send,
                             content, voice_transcript, keep_vsrc, voice_dur,
-                            tokens, client_red_level, red_hits,
+                            tokens, client_red_level, red_hits, sens_tags,
                             has_media, media_id, chash, moment, row_id,
                         ),
                     )
@@ -1193,6 +1198,54 @@ def stats(
     }
 
 
+def _norm_tags(raw: Any) -> str:
+    if isinstance(raw, list):
+        vals = sorted({str(x).strip() for x in raw if str(x).strip()})
+        return ",".join(vals)[:180]
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    vals = sorted({x.strip() for x in s.split(",") if x.strip()})
+    return ",".join(vals)[:180]
+
+
+def _strip_session_label(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]|〔[^〕]*〕|【[^】]*】", "", str(s or ""))).strip()
+
+
+def resolve_session(conn: sqlite3.Connection, raw_query: str) -> tuple[str, str]:
+    """Resolve user/AI-provided session name or id to canonical session_id (inspired by personal-data-hub)."""
+    raw = str(raw_query or "").strip()
+    if not raw:
+        raise StoreError("bad_session", "session_id is required", 400)
+    r = conn.execute("SELECT session_id FROM sessions WHERE session_id = ? LIMIT 1", (raw,)).fetchone()
+    if r:
+        return str(r["session_id"]), ""
+    stripped = _strip_session_label(raw)
+    for cand in [c for c in (raw, stripped) if c]:
+        rows = conn.execute(
+            "SELECT session_id FROM sessions WHERE display_name = ? OR remark = ? OR nick = ? LIMIT 5",
+            (cand, cand, cand),
+        ).fetchall()
+        if len(rows) == 1:
+            return str(rows[0]["session_id"]), raw
+    base = stripped or raw
+    if len(base) >= 2:
+        like = f"%{base}%"
+        rows = conn.execute(
+            "SELECT session_id, display_name FROM sessions WHERE display_name LIKE ? OR remark LIKE ? OR nick LIKE ? OR session_id LIKE ? ORDER BY msg_count DESC LIMIT 8",
+            (like, like, like, like),
+        ).fetchall()
+        if len(rows) == 1:
+            return str(rows[0]["session_id"]), raw
+        if len(rows) > 1:
+            cands = " | ".join(f"「{x['display_name']}」({x['session_id']})" for x in rows)
+            raise StoreError("ambiguous_session", f"匹配到多个会话：{cands}。请直接传括号内的 session_id。", 404)
+    top = conn.execute("SELECT session_id, display_name FROM sessions ORDER BY last_ts DESC LIMIT 8").fetchall()
+    hint = " | ".join(f"「{x['display_name']}」({x['session_id']})" for x in top)
+    raise StoreError("session_not_found", f"未找到会话「{raw}」。最近会话：{hint}", 404)
+
+
 def _row_to_msg(r: sqlite3.Row) -> dict[str, Any]:
     dt = datetime.fromtimestamp(int(r["create_time"]), tz=CN).strftime("%Y-%m-%d %H:%M:%S")
     sid = str(r["session_id"])
@@ -1214,7 +1267,68 @@ def _row_to_msg(r: sqlite3.Row) -> dict[str, Any]:
         item["voice_duration_sec"] = r["voice_duration_sec"]
     if r["media_id"]:
         item["media_id"] = r["media_id"]
+    if "sensitivity_tags" in r.keys() and r["sensitivity_tags"]:
+        item["sensitivity_tags"] = [t for t in str(r["sensitivity_tags"]).split(",") if t]
     return item
+
+
+def get_day_log(
+    conn: sqlite3.Connection,
+    *,
+    from_day: str,
+    to_day: str = "",
+    source: str = "",
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Chronological cross-session transcript across 1..31 days (inspired by personal-data-hub mode=timeline)."""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", from_day):
+        raise StoreError("bad_date", "from must be YYYY-MM-DD", 400)
+    td = to_day or from_day
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", td):
+        raise StoreError("bad_date", "to must be YYYY-MM-DD", 400)
+    if td < from_day:
+        from_day, td = td, from_day
+    d0 = datetime.strptime(from_day, "%Y-%m-%d")
+    d1 = datetime.strptime(td, "%Y-%m-%d")
+    if (d1 - d0).days > 30:
+        raise StoreError("range_too_large", "一次最多查询 31 天，请缩小日期范围", 400)
+    lim = max(1, min(int(limit), 500))
+    off = max(0, int(offset))
+    clauses = ["m.day >= ?", "m.day <= ?"]
+    params: list[Any] = [from_day, td]
+    src = source.strip().lower()
+    if src == "qq":
+        clauses.append("m.session_id LIKE 'qq:%'")
+    elif src == "wechat":
+        clauses.append("m.session_id NOT LIKE 'qq:%'")
+    where = " AND ".join(clauses)
+    total = int(conn.execute(f"SELECT COUNT(*) FROM messages m WHERE {where}", params).fetchone()[0])
+    rows = conn.execute(
+        f"""
+        SELECT m.*, s.display_name AS session_display
+        FROM messages m
+        LEFT JOIN sessions s ON s.session_id = m.session_id
+        WHERE {where}
+        ORDER BY m.create_time ASC, m.id ASC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, lim, off],
+    ).fetchall()
+    items = []
+    for r in rows:
+        it = _row_to_msg(r)
+        it["session_name"] = str(r["session_display"] or it["session_id"])
+        items.append(it)
+    return {
+        "from": from_day,
+        "to": td,
+        "total": total,
+        "offset": off,
+        "count": len(items),
+        "has_more": (off + len(items)) < total,
+        "items": items,
+    }
 
 
 def search_messages(
@@ -1225,6 +1339,7 @@ def search_messages(
     from_day: str = "",
     to_day: str = "",
     is_send: int | None = None,
+    tag: str = "",
     limit: int = 30,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -1248,6 +1363,9 @@ def search_messages(
     if is_send in (0, 1):
         clauses.append("m.is_send = ?")
         params.append(is_send)
+    if tag.strip():
+        clauses.append("m.sensitivity_tags LIKE ?")
+        params.append(f"%{tag.strip()}%")
 
     # First try FTS5 match on whitespace-safe tokens, fallback to LIKE for CJK substrings
     safe_fts = '"' + kw.replace('"', '""') + '"'

@@ -596,6 +596,25 @@ class TestOAuthAndAdminPanel(unittest.TestCase):
                 st = db.server_status(conn, p, Path(td) / "media")
                 self.assertEqual(st["messages"], 2)
                 self.assertTrue(st["stats_exact"])
+
+                # v1.8.1: resolve_session, chat_day_log(md), sensitivity_tags persistence & tag filter
+                db.upsert_batch(
+                    conn,
+                    session={"session_id": "wxid_tag", "display_name": "财务测试", "kind": "私聊"},
+                    items=[{"msg_uid": "t1", "create_time": 1735689690, "is_send": 1, "content": "验证码 [验证码]", "sensitivity_tags": "otp,credential"}],
+                )
+                md_msg = mcp_tools.call("chat_messages", {"session_id": "QQ好友", "format": "md"}, ctx)
+                self.assertEqual(md_msg["session_id"], "qq:12345")
+                self.assertIn("QQ测试", md_msg["markdown"])
+                with self.assertRaises(mcp_tools.ToolError):
+                    mcp_tools.call("chat_messages", {"session_id": "不存在的会话XYZ"}, ctx)
+                dlog = mcp_tools.call("chat_day_log", {"from": "2025-01-01", "to": "2025-01-02", "format": "md"}, ctx)
+                self.assertEqual(dlog["total"], 3)
+                self.assertIn("「[QQ] QQ好友」", dlog["markdown"])
+                self.assertIn("otp", dlog["markdown"])
+                tagged = mcp_tools.call("chat_search", {"keyword": "验证码", "tag": "otp"}, ctx)
+                self.assertEqual(tagged["count"], 1)
+                self.assertEqual(tagged["items"][0]["sensitivity_tags"], ["credential", "otp"])
             finally:
                 conn.close()
 

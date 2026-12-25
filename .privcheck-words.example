@@ -1,0 +1,7 @@
+# Copy to .privcheck-words (gitignored) and add one sensitive term per line.
+# Examples (replace with your own real values locally — never commit them!):
+# my-private-domain.example
+# my-ecs-ip
+# my-real-name
+# wxid_myaccount
+# /Users/myusername

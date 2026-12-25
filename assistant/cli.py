@@ -121,6 +121,7 @@ def _capabilities(cfg: dict[str, Any]) -> dict[str, Any]:
             "decrypt": "Explicitly refresh decrypted WeChat DB (--capture-key)",
             "backup-scan": "Inspect WeChat backup (.xb SQLite or 4.x RMFH xwechat_backup/)",
             "backup-restore": "Restore text/voice metadata from .xb or key-supplied 4.x RMFH backup",
+            "export-text": "Export decrypted WeChat/QQ chats to clean JSONL honoring redaction.local_storage_mode",
             "qq-probe": "Inspect local QQ NT installation, DBs & decrypted exports",
             "qq-import": "Import QQ JSON/JSONL export into AppData/decrypted/qq/",
             "qq-decrypt": "Decrypt local QQ NT history via chatlog-keeper (Windows/Linux)",
@@ -366,6 +367,11 @@ def main() -> int:
     p_br.add_argument("--after-ts", type=int, default=0)
     p_br.add_argument("--max-packages", type=int, default=0)
 
+    p_et = sub.add_parser("export-text", help="Export decrypted WeChat/QQ to JSONL honoring local_storage_mode")
+    p_et.add_argument("--out-dir", type=Path, default=None)
+    p_et.add_argument("--source", choices=["wechat", "qq", "all"], default="all")
+    p_et.add_argument("--limit", type=int, default=0)
+
     p_dec = sub.add_parser("decrypt", help="Explicitly refresh decrypted DB (anti-ban opt-in)")
     p_dec.add_argument("--capture-key", action="store_true")
 
@@ -597,6 +603,10 @@ def main() -> int:
                 after_ts=args.after_ts,
                 max_packages=args.max_packages,
             )
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "export-text":
+        res = sync_engine.export_local_text(cfg, args.out_dir, source=args.source, limit=args.limit)
         _print_json(res)
         return 0 if res.get("ok") else 1
     if args.cmd == "server-import":

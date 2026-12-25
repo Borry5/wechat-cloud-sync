@@ -745,6 +745,7 @@ def run_sync(
                         "tokens": toks,
                         "redaction_level": str(red_pol["level"]),
                         "redacted_hits": hits_sum if want_redact_cloud else 0,
+                        "sensitivity_tags": ",".join(msg_tags),
                     })
                     session_counts[pub_disp] += 1
 
@@ -1029,6 +1030,7 @@ def run_sync(
                     "tokens": toks,
                     "redaction_level": str(red_pol["level"]),
                     "redacted_hits": hits_sum if want_redact_cloud else 0,
+                    "sensitivity_tags": ",".join(msg_tags),
                 }
                 buffers[pub_sid].append(item)
                 session_counts[pub_disp] += 1
@@ -1147,6 +1149,147 @@ def run_sync(
         metrics={"dbs_done": db_total_now, "dbs_total": db_total_now, "eta_sec": 0},
     )
     return summary
+
+
+def export_local_text(
+    cfg: dict[str, Any],
+    out_dir: Path | None = None,
+    *,
+    source: str = "all",
+    limit: int = 0,
+) -> dict[str, Any]:
+    """Export decrypted WeChat/QQ messages to clean JSONL respecting `redaction.local_storage_mode`."""
+    from datetime import timedelta, timezone
+
+    cn = timezone(timedelta(hours=8))
+    dest = Path(out_dir) if out_dir else config.default_decrypted_text_dir()
+    sess_dir = dest / "sessions"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    red_pol = redaction.normalize_policy(cfg.get("redaction"))
+    local_mode = str(red_pol.get("local_storage_mode") or "raw").lower()
+    want_redact_local = local_mode == "redact"
+    want_drop_local = local_mode == "drop"
+    scan_pol = {**red_pol, "enabled": True} if want_redact_local else red_pol
+    auto_tag = bool(red_pol.get("auto_tag", True))
+
+    handles: dict[str, Any] = {}
+    stats: dict[str, dict[str, Any]] = {}
+    ctx_win: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=3))
+    tag_totals: Counter[str] = Counter()
+    tot_msgs = tot_me = tot_vt = dropped_local = flagged_local = max_ts = 0
+
+    def _safe(s: str) -> str:
+        return re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (s or "").strip())[:60] or "session"
+
+    def _emit(cmeta: dict[str, str], msg: dict[str, Any]) -> None:
+        nonlocal tot_msgs, tot_me, tot_vt, dropped_local, flagged_local, max_ts
+        kind = str(cmeta.get("kind") or "私聊")
+        if kind not in ("私聊", "群聊"):
+            return
+        sid = str(cmeta["username"])
+        disp = str(cmeta.get("display") or sid)
+        orig_c = str(msg.get("content") or "")
+        orig_vt = str(msg.get("voice_transcript") or "")
+        prev_l = list(ctx_win[sid])
+        if auto_tag or want_redact_local or want_drop_local:
+            dc = redaction.detect_sensitive(orig_c, prev_l, scan_pol, apply_redact=want_redact_local)
+            dv = redaction.detect_sensitive(orig_vt, prev_l, scan_pol, apply_redact=want_redact_local) if orig_vt else {"tags": [], "text": ""}
+            tags = sorted(set(dc["tags"]) | set(dv["tags"]))
+            out_c = dc["text"] if want_redact_local else orig_c
+            out_vt = dv["text"] if want_redact_local else orig_vt
+        else:
+            tags, out_c, out_vt = [], orig_c, orig_vt
+        if orig_c and orig_c not in _MEDIA_PLACEHOLDERS:
+            ctx_win[sid].append(orig_c[:120])
+        if tags:
+            flagged_local += 1
+            for tg in tags:
+                tag_totals[tg] += 1
+        if want_drop_local and tags:
+            dropped_local += 1
+            return
+
+        if sid not in handles:
+            tag = re.sub(r"[^A-Za-z0-9_@-]+", "_", sid)[:24]
+            fname = f"{kind}_{_safe(disp)}__{tag}.jsonl"
+            handles[sid] = open(sess_dir / fname, "w", encoding="utf-8")
+            stats[sid] = {
+                "session_id": sid, "display_name": disp, "kind": kind, "file": f"sessions/{fname}",
+                "msg_count": 0, "me_count": 0, "voice_transcripts": 0, "first_ts": int(msg.get("create_time") or 0), "last_ts": int(msg.get("create_time") or 0),
+            }
+        ct = int(msg.get("create_time") or 0)
+        is_send = int(msg.get("is_send") or 0)
+        rec: dict[str, Any] = {
+            "t": datetime.fromtimestamp(ct, tz=cn).strftime("%Y-%m-%d %H:%M:%S") if ct else "",
+            "ts": ct,
+            "me": bool(is_send),
+            "s": "我" if is_send else str(msg.get("sender_name") or disp),
+            "type": str(msg.get("type_name") or "文本消息"),
+            "c": out_c,
+        }
+        if out_vt:
+            rec["vt"] = out_vt
+            tot_vt += 1
+        if tags:
+            rec["tags"] = tags
+        handles[sid].write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+        st = stats[sid]
+        st["msg_count"] += 1
+        st["me_count"] += is_send
+        if out_vt:
+            st["voice_transcripts"] += 1
+        if ct and (st["first_ts"] == 0 or ct < st["first_ts"]):
+            st["first_ts"] = ct
+        if ct > st["last_ts"]:
+            st["last_ts"] = ct
+        max_ts = max(max_ts, ct)
+        tot_msgs += 1
+        tot_me += is_send
+
+    t0 = time.monotonic()
+    try:
+        dec = wechat_local.find_decrypted_dir(cfg) if source in ("wechat", "all") else None
+        if dec:
+            my_wxid = wechat_local.detect_my_wxid(dec, account_name=dec.name)
+            contacts = wechat_local.load_contacts(dec)
+            exp_home = Path(str((cfg.get("local") or {}).get("export_home") or "")).expanduser()
+            wmap = wechat_local.load_whisper_cache(exp_home)
+            for cmeta, msg in wechat_local.iter_messages(dec, my_wxid, contacts, allowed_sessions=None, cursors={}, date_from_ts=0, include_vt=True, whisper_map=wmap):
+                _emit(cmeta, msg)
+                if limit > 0 and (tot_msgs + dropped_local) >= limit:
+                    break
+        if source in ("qq", "all") and (limit <= 0 or (tot_msgs + dropped_local) < limit):
+            for cmeta, msg in qq_local.iter_qq_messages(cfg, cursors={}, date_from_ts=0, include_vt=True):
+                _emit(cmeta, msg)
+                if limit > 0 and (tot_msgs + dropped_local) >= limit:
+                    break
+    finally:
+        for fh in handles.values():
+            fh.close()
+
+    ordered = sorted(stats.values(), key=lambda x: x["msg_count"], reverse=True)
+    for x in ordered:
+        x["first_day"] = datetime.fromtimestamp(x["first_ts"], tz=cn).strftime("%Y-%m-%d") if x["first_ts"] else ""
+        x["last_day"] = datetime.fromtimestamp(x["last_ts"], tz=cn).strftime("%Y-%m-%d") if x["last_ts"] else ""
+    idx_obj = {
+        "generated_at": datetime.now(tz=cn).strftime("%Y-%m-%d %H:%M:%S +08:00"),
+        "max_msg_time": datetime.fromtimestamp(max_ts, tz=cn).strftime("%Y-%m-%d %H:%M:%S +08:00") if max_ts else "",
+        "local_storage_mode": local_mode,
+        "sessions": len(ordered),
+        "messages": tot_msgs,
+        "me_messages": tot_me,
+        "voice_transcripts": tot_vt,
+        "sensitive_flagged": flagged_local,
+        "sensitive_dropped": dropped_local,
+        "sensitive_by_tag": dict(tag_totals),
+        "items": ordered,
+    }
+    (dest / "index.json").write_text(json.dumps(idx_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    idx_obj["ok"] = True
+    idx_obj["out_dir"] = str(dest)
+    idx_obj["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+    idx_obj.pop("items", None)
+    return idx_obj
 
 
 def _sync_optional_media(
