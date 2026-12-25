@@ -572,7 +572,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <option value="strict_with_pseudonyms">strict_with_pseudonyms（全部高危 + IP + 伪名）</option>
           <option value="none">none（不脱敏，仅私密自用）</option>
         </select>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;margin-top:6px">
+          <div>
+            <label>本地存储敏感信息</label>
+            <select id="r-local-mode">
+              <option value="raw">raw（保留原文并标注）</option>
+              <option value="redact">redact（本地脱敏存储）</option>
+              <option value="drop">drop（本地丢弃敏感条）</option>
+            </select>
+          </div>
+          <div>
+            <label>云端同步敏感信息</label>
+            <select id="r-cloud-mode">
+              <option value="allow">allow（允许原样同步）</option>
+              <option value="redact">redact（脱敏后同步，推荐）</option>
+              <option value="drop">drop（跳过敏感条不上传）</option>
+            </select>
+          </div>
+        </div>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:2px 8px;margin-top:4px">
+          <label class="chk"><input type="checkbox" id="r-autotag"> 自动标注</label>
+          <label class="chk"><input type="checkbox" id="r-ctx"> 上下文辨析</label>
           <label class="chk"><input type="checkbox" id="r-phone"> 手机号</label>
           <label class="chk"><input type="checkbox" id="r-id"> 身份证</label>
           <label class="chk"><input type="checkbox" id="r-bank"> 银行卡</label>
@@ -882,6 +902,10 @@ function fillForm(cfg) {
   document.getElementById("m-quota").value = m.total_quota_mb || 500;
   document.getElementById("r-level").value = r.level || "high_risk";
   document.getElementById("r-en").checked = !!r.enabled;
+  document.getElementById("r-local-mode").value = r.local_storage_mode || "raw";
+  document.getElementById("r-cloud-mode").value = r.cloud_sync_mode || (r.enabled ? "redact" : "allow");
+  document.getElementById("r-autotag").checked = r.auto_tag !== false;
+  document.getElementById("r-ctx").checked = r.context_detect !== false;
   document.getElementById("r-phone").checked = !!r.redact_phone;
   document.getElementById("r-id").checked = !!r.redact_id_card;
   document.getElementById("r-bank").checked = !!r.redact_bank_card;
@@ -1002,6 +1026,10 @@ function collectCfg() {
     redaction: {
       level: document.getElementById("r-level").value,
       enabled: document.getElementById("r-en").checked,
+      local_storage_mode: document.getElementById("r-local-mode").value,
+      cloud_sync_mode: document.getElementById("r-cloud-mode").value,
+      auto_tag: document.getElementById("r-autotag").checked,
+      context_detect: document.getElementById("r-ctx").checked,
       redact_phone: document.getElementById("r-phone").checked,
       redact_id_card: document.getElementById("r-id").checked,
       redact_bank_card: document.getElementById("r-bank").checked,
@@ -1983,8 +2011,8 @@ def serve_ui(*, host: str = "127.0.0.1", port: int = 8799, open_browser: bool = 
                 self._reply_json(200, {"ok": True, "config": config.public_config_view(config.load_config())})
                 return
             if path == "/api/redact-test":
-                out, hits = redaction.redact_text(str(body.get("text") or ""), body.get("policy"))
-                self._reply_json(200, {"output": out, "hits": hits})
+                det = redaction.detect_sensitive(str(body.get("text") or ""), None, body.get("policy"), apply_redact=True)
+                self._reply_json(200, {"output": det["text"], "hits": det["hits"], "tags": det["tags"], "risk": det["risk"]})
                 return
             if path == "/api/jobs/cancel":
                 self._reply_json(200, job_mgr.cancel(str(body.get("job_id") or "")))

@@ -38,22 +38,23 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "chat_whoami",
         "title": "确认接入范围与脱敏状态",
-        "description": "返回当前只读 Key 的权限、云端会话/消息总量、覆盖起止日期与当前脱敏档位。开始分析前建议先调用一次。",
+        "description": "返回当前只读 Key 的权限、云端微信与 QQ 聊天会话/消息总量、覆盖起止日期与当前脱敏档位。同一只读 Key 默认可同时访问微信与 QQ（qq: 前缀）聊天记录。",
         "inputSchema": _schema({}),
     },
     {
         "name": "chat_overview",
-        "title": "聊天库总览",
-        "description": "返回全量私聊/群聊总量、语音与转文字条数、分类汇总以及消息量 Top 10 会话。",
+        "title": "聊天库总览（微信 + QQ）",
+        "description": "返回全量微信/QQ 私聊与群聊总量、按来源汇总（by_source）、语音与转文字条数、分类汇总以及消息量 Top 10 会话。",
         "inputSchema": _schema({}),
     },
     {
         "name": "chat_list_sessions",
-        "title": "列出联系人与群聊会话",
-        "description": "按消息量或最近活跃时间列出已同步会话，支持按类型与关键词筛选。",
+        "title": "列出联系人与群聊会话（微信 + QQ）",
+        "description": "按消息量或最近活跃时间列出已同步的微信与 QQ 会话，支持按来源(wechat/qq)、类型与关键词筛选。",
         "inputSchema": _schema({
+            "source": {"type": "string", "enum": ["wechat", "qq", ""], "description": "留空返回微信+QQ全部会话"},
             "kind": {"type": "string", "enum": ["私聊", "群聊", "公众号", "其他", ""]},
-            "keyword": {"type": "string", "description": "备注/昵称/wxid 关键词"},
+            "keyword": {"type": "string", "description": "备注/昵称/wxid/qq号 关键词"},
             "sort_by": {"type": "string", "enum": ["msg_count", "last_ts"]},
             "limit": {"type": "integer", "minimum": 1, "maximum": 200},
             "offset": {"type": "integer", "minimum": 0},
@@ -165,6 +166,7 @@ def call(name: str, arguments: dict[str, Any], ctx: ToolContext) -> dict[str, An
         if name == "chat_list_sessions":
             return db.list_sessions(
                 ctx.conn,
+                source=_s(arguments, "source", "", 16),
                 kind=_s(arguments, "kind", "", 16),
                 keyword=_s(arguments, "keyword", "", 64),
                 sort_by=_s(arguments, "sort_by", "msg_count", 16),

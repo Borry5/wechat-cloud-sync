@@ -566,6 +566,39 @@ class TestOAuthAndAdminPanel(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_same_read_key_queries_wechat_and_qq_with_source_filter(self) -> None:
+        import mcp_tools
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "t.db"
+            conn = db.connect(p)
+            try:
+                db.ensure_schema(conn)
+                db.upsert_batch(
+                    conn,
+                    session={"session_id": "wxid_abc", "display_name": "微信好友", "kind": "私聊"},
+                    items=[{"msg_uid": "w1", "create_time": 1735689600, "is_send": 1, "content": "微信测试"}],
+                )
+                db.upsert_batch(
+                    conn,
+                    session={"session_id": "qq:12345", "display_name": "[QQ] QQ好友", "kind": "私聊"},
+                    items=[{"msg_uid": "q1", "create_time": 1735689660, "is_send": 0, "content": "QQ测试"}],
+                )
+                ctx = mcp_tools.ToolContext(conn=conn, key_id="k1", scopes=["read"], now=1735689700)
+                ov = mcp_tools.call("chat_overview", {}, ctx)
+                self.assertEqual(ov["messages"], 2)
+                self.assertEqual({x["source"]: x["sessions"] for x in ov["by_source"]}, {"wechat": 1, "qq": 1})
+                all_s = mcp_tools.call("chat_list_sessions", {}, ctx)
+                self.assertEqual(all_s["total"], 2)
+                qq_s = mcp_tools.call("chat_list_sessions", {"source": "qq"}, ctx)
+                self.assertEqual([x["session_id"] for x in qq_s["items"]], ["qq:12345"])
+                wc_s = mcp_tools.call("chat_list_sessions", {"source": "wechat"}, ctx)
+                self.assertEqual([x["session_id"] for x in wc_s["items"]], ["wxid_abc"])
+                st = db.server_status(conn, p, Path(td) / "media")
+                self.assertEqual(st["messages"], 2)
+                self.assertTrue(st["stats_exact"])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

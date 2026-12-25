@@ -11,12 +11,13 @@ import re
 import tarfile
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import config
+import logger
 import qq_local
 import redaction
 import server_control
@@ -31,12 +32,16 @@ except Exception:
     _HAS_JIEBA = False
 
 _WORD_SPLIT_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fa5]{2,}")
+_HAS_INDEXABLE_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fa5]{2,}")
+_MEDIA_PLACEHOLDERS = frozenset({"[图片]", "[动画表情]", "[语音]", "[视频]", "[通话]", "[表情]", "[文件]"})
 
 
 def tokenize(text: str) -> str:
     """Pre-tokenize text locally so the small-RAM ECS FTS5 index stays fast and lightweight."""
-    if not text or len(text) < 2:
+    if not text or len(text) < 2 or text in _MEDIA_PLACEHOLDERS or not _HAS_INDEXABLE_RE.search(text):
         return ""
+    if len(text) <= 4 and text.isdigit():
+        return text
     if _HAS_JIEBA and jieba is not None:
         words = [w.strip() for w in jieba.cut_for_search(text) if len(w.strip()) >= 2]
     else:
@@ -296,6 +301,8 @@ def run_sync(
 
     snap_ctx = None
     read_dir = dec_dir
+    snap_t0 = time.monotonic()
+    timing_ms: dict[str, int] = {"snapshot_ms": 0, "index_ms": 0, "scan_redact_ms": 0, "tokenize_ms": 0, "pack_ms": 0, "upload_ms": 0}
     if use_snapshot and dec_dir is not None:
         _step("snapshot", "running", "复制只读快照…", 0.0)
         _upd(phase="snapshot", phase_label="创建只读快照", overall_pct=2.0, phase_pct=0.0, detail="正在复制本地已解密数据库到临时只读快照（不触碰运行中的微信）…")
@@ -335,6 +342,7 @@ def run_sync(
             return {"ok": False, "cancelled": True, "detail": "在创建只读快照阶段已安全停止。"}
         _step("snapshot", "done", "只读快照已完成", 100.0)
         _log("只读快照创建完成", "ok")
+        timing_ms["snapshot_ms"] = int((time.monotonic() - snap_t0) * 1000)
     else:
         _step("snapshot", "skipped", "已禁用快照", 100.0)
         _upd(overall_pct=10.0)
@@ -344,6 +352,13 @@ def run_sync(
     total_updated = 0
     total_skipped = 0
     total_vt = 0
+    dropped_sensitive = 0
+    sensitive_count = 0
+    sensitive_by_tag: Counter[str] = Counter()
+    ctx_win: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=3))
+    cloud_mode = str(red_pol.get("cloud_sync_mode") or ("redact" if red_pol.get("enabled") else "allow"))
+    auto_tag = bool(red_pol.get("auto_tag", True))
+    want_redact_cloud = (cloud_mode == "redact" and bool(red_pol.get("enabled")))
     batches_sent = 0
     batches_failed = 0
     red_hit_totals: Counter[str] = Counter()
@@ -356,8 +371,10 @@ def run_sync(
     cancelled_mid_run = False
     total_expected = 0
     scan_t0 = time.monotonic()
+    idx_t0 = time.monotonic()
     last_ui_push = 0.0
     cur_db_label = ""
+    logger.log_event("info", "sync", f"sync started dry_run={dry_run} source={sync_sources} cloud_mode={cloud_mode} local_mode={red_pol.get('local_storage_mode')}")
     cur_session_label = ""
     db_index_now = 0
     db_total_now = 0
@@ -444,7 +461,9 @@ def run_sync(
             err_s = f"{sess_name}({sid_key}): {exc}"
             errors.append(err_s)
             _log(f"批次推送失败：{err_s}", "err")
+            logger.log_event("error", "sync", f"upload_batch failed: {err_s}")
         finally:
+            timing_ms["upload_ms"] += int((time.monotonic() - bt0) * 1000)
             buf.clear()
         _emit_scan_progress(force=False)
         if throttle_sec > 0:
@@ -534,10 +553,18 @@ def run_sync(
                     db_cb=db_cb_fn,
                 )
             if qq_dirs:
-                yield from qq_local.iter_qq_messages(cfg, cursors=cursors, date_from_ts=date_floor, include_vt=include_vt)
+                inc_priv_qq = bool(scope_cfg.get("include_private", True))
+                inc_grp_qq = bool(scope_cfg.get("include_groups", True))
+                for qmeta, qmsg in qq_local.iter_qq_messages(cfg, cursors=cursors, date_from_ts=date_floor, include_vt=include_vt):
+                    qkind = str(qmeta.get("kind") or "私聊")
+                    if (qkind == "群聊" and not inc_grp_qq) or (qkind != "群聊" and not inc_priv_qq):
+                        continue
+                    yield qmeta, qmsg
 
+        timing_ms["index_ms"] = int((time.monotonic() - idx_t0) * 1000)
         total_expected = int(plan["total_messages"])
         db_total_now = len(plan["dbs"])
+        matched_sessions_est = int(plan["matched_sessions"])
         rem_cap = min(max_messages, total_expected) if (max_messages > 0 and total_expected > 0) else total_expected
         if dry_run:
             chosen_mode = "preview"
@@ -546,16 +573,17 @@ def run_sync(
         elif configured_mode == "stream":
             chosen_mode = "stream"
         else:
-            chosen_mode = "archive" if rem_cap >= archive_threshold else "stream"
+            # Multi-session deltas (e.g. 1,425 msgs across 1,291 sessions) collapse 1,291 round-trips into 1 archive upload
+            chosen_mode = "archive" if (rem_cap >= archive_threshold or matched_sessions_est >= 10) else "stream"
 
         est_chunks = max(1, (rem_cap + archive_chunk_cap - 1) // archive_chunk_cap) if chosen_mode == "archive" else 0
         decision_msg = (
             f"预览模式：共 {rem_cap:,} 条待预演（不上传）"
             if dry_run
             else (
-                f"自动决策：待同步 {rem_cap:,} 条（策略={configured_mode}，阈值={archive_threshold:,}）→ 选用【分卷压缩打包模式】，预计 {est_chunks} 个 .tar.gz 压缩包（每包 ≤ {archive_chunk_cap:,} 条）"
+                f"自动决策：待同步 {rem_cap:,} 条 / {matched_sessions_est:,} 会话（策略={configured_mode}，阈值={archive_threshold:,}）→ 选用【分卷压缩打包模式】，预计 {est_chunks} 个 .tar.gz 压缩包（避免逐会话 HTTP 往返）"
                 if chosen_mode == "archive"
-                else f"自动决策：待同步 {rem_cap:,} 条（策略={configured_mode}，阈值={archive_threshold:,}）→ 选用【轻量流式直传模式】，零打包开销"
+                else f"自动决策：待同步 {rem_cap:,} 条 / {matched_sessions_est:,} 会话（策略={configured_mode}，阈值={archive_threshold:,}）→ 选用【轻量流式直传模式】，零打包开销"
             )
         )
         _step("index", "done", f"{plan['matched_sessions']}会话 · {'压缩打包' if chosen_mode == 'archive' else ('流式' if chosen_mode == 'stream' else '预演')}", 100.0)
@@ -578,7 +606,9 @@ def run_sync(
                 if not chunk_rows:
                     return
                 chunk_seq += 1
+                pk0 = time.monotonic()
                 ap, r_sz, g_sz = _write_archive_chunk(arch_dir, chunk_seq, chunk_sessions, chunk_rows)
+                timing_ms["pack_ms"] += int((time.monotonic() - pk0) * 1000)
                 raw_bytes_total += r_sz
                 gz_bytes_total += g_sz
                 arch_chunks.append({"path": ap, "index": chunk_seq, "msgs": len(chunk_rows), "raw": r_sz, "gz": g_sz})
@@ -624,8 +654,9 @@ def run_sync(
                     raw_wxid = str(cmeta["username"])
                     kind = str(cmeta.get("kind") or "私聊")
                     if use_pseudo:
-                        pub_sid = _get_pseudonym(st, raw_wxid, kind)
-                        pub_disp = pub_sid
+                        base_ps = _get_pseudonym(st, raw_wxid, kind)
+                        pub_sid = f"qq:{base_ps}" if raw_wxid.startswith("qq:") else base_ps
+                        pub_disp = f"[QQ] {base_ps}" if raw_wxid.startswith("qq:") else base_ps
                         pub_remark = ""
                         pub_nick = ""
                         sender_name = "我" if msg["is_send"] else (pub_sid if kind != "群聊" else _get_pseudonym(st, msg["sender_id"], "私聊"))
@@ -638,6 +669,40 @@ def run_sync(
                         sender_name = str(msg["sender_name"])
                         sender_id = str(msg["sender_id"])
                     cur_session_label = pub_disp
+
+                    rt0 = time.monotonic()
+                    orig_content = msg["content"]
+                    orig_vt = msg["voice_transcript"]
+                    prev_list = list(ctx_win[raw_wxid])
+                    if auto_tag or want_redact_cloud or cloud_mode == "drop":
+                        dc = redaction.detect_sensitive(orig_content, prev_list, red_pol, apply_redact=want_redact_cloud)
+                        dv = redaction.detect_sensitive(orig_vt, prev_list, red_pol, apply_redact=want_redact_cloud) if orig_vt else {"tags": [], "hits": {}, "text": ""}
+                        msg_tags = sorted(set(dc["tags"]) | set(dv["tags"]))
+                        clean_c = dc["text"] if want_redact_cloud else orig_content
+                        clean_vt = dv["text"] if want_redact_cloud else orig_vt
+                        h1, h2 = dc["hits"], dv["hits"]
+                    else:
+                        msg_tags = []
+                        clean_c, clean_vt, h1, h2 = orig_content, orig_vt, {}, {}
+                    if orig_content and orig_content not in _MEDIA_PLACEHOLDERS:
+                        ctx_win[raw_wxid].append(orig_content[:120])
+                    timing_ms["scan_redact_ms"] += int((time.monotonic() - rt0) * 1000)
+
+                    if msg_tags:
+                        sensitive_count += 1
+                        for tg in msg_tags:
+                            sensitive_by_tag[tg] += 1
+                    hits_sum = sum(h1.values()) + sum(h2.values())
+                    for d in (h1, h2):
+                        red_hit_totals.update(d)
+
+                    total_scanned += 1
+                    if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
+                        session_max_ts[raw_wxid] = int(msg["create_time"])
+                    if cloud_mode == "drop" and msg_tags:
+                        dropped_sensitive += 1
+                        continue
+
                     if pub_sid not in chunk_sessions:
                         meta_obj = {
                             "session_id": pub_sid,
@@ -650,22 +715,18 @@ def run_sync(
                         chunk_sessions[pub_sid] = meta_obj
                         session_metas.setdefault(pub_sid, meta_obj)
 
-                    orig_content = msg["content"]
-                    orig_vt = msg["voice_transcript"]
-                    clean_c, h1 = redaction.redact_text(orig_content, red_pol)
-                    clean_vt, h2 = redaction.redact_text(orig_vt, red_pol)
-                    hits_sum = sum(h1.values()) + sum(h2.values())
-                    for d in (h1, h2):
-                        red_hit_totals.update(d)
-                    if hits_sum > 0 and len(samples) < 12:
+                    if want_redact_cloud and hits_sum > 0 and len(samples) < 12:
                         samples.append({
                             "session": pub_disp,
+                            "tags": msg_tags,
                             "before": (orig_content if orig_content != "[语音]" else orig_vt)[:120],
                             "after": (clean_c if orig_content != "[语音]" else clean_vt)[:120],
                         })
                     if clean_vt:
                         total_vt += 1
-                    toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in ("[图片]", "[动画表情]", "[语音]", "[视频]", "[通话]")) or clean_vt else ""
+                    tk0 = time.monotonic()
+                    toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in _MEDIA_PLACEHOLDERS) or clean_vt else ""
+                    timing_ms["tokenize_ms"] += int((time.monotonic() - tk0) * 1000)
                     chunk_rows.append({
                         "session_id": pub_sid,
                         "msg_uid": msg["msg_uid"],
@@ -683,12 +744,9 @@ def run_sync(
                         "voice_duration_sec": msg["voice_duration_sec"],
                         "tokens": toks,
                         "redaction_level": str(red_pol["level"]),
-                        "redacted_hits": hits_sum,
+                        "redacted_hits": hits_sum if want_redact_cloud else 0,
                     })
                     session_counts[pub_disp] += 1
-                    total_scanned += 1
-                    if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
-                        session_max_ts[raw_wxid] = int(msg["create_time"])
 
                     if len(chunk_rows) >= archive_chunk_cap:
                         _seal_chunk()
@@ -794,6 +852,7 @@ def run_sync(
                             err_s = f"{c_path.name}: {last_exc}"
                             errors.append(err_s)
                             _log(f"压缩包入库失败：{err_s}", "err")
+                            logger.log_event("error", "sync", f"upload_archive failed: {err_s}")
                         else:
                             ins = int(res_c.get("inserted") or 0)
                             upd = int(res_c.get("updated") or 0)
@@ -805,6 +864,7 @@ def run_sync(
                             msgs_uploaded_so_far += c_msgs
                             up_bytes_done += c_gz
                             tot_ms = int((time.monotonic() - ct0) * 1000)
+                            timing_ms["upload_ms"] += tot_ms
                             elapsed_up = max(0.05, time.monotonic() - up_t0)
                             rate_msg = msgs_uploaded_so_far / elapsed_up
                             eta_up = int(max(0.0, (total_scanned - msgs_uploaded_so_far) / rate_msg)) if (total_scanned > msgs_uploaded_so_far and rate_msg > 1) else 0
@@ -879,8 +939,9 @@ def run_sync(
                 raw_wxid = str(cmeta["username"])
                 kind = str(cmeta.get("kind") or "私聊")
                 if use_pseudo:
-                    pub_sid = _get_pseudonym(st, raw_wxid, kind)
-                    pub_disp = pub_sid
+                    base_ps = _get_pseudonym(st, raw_wxid, kind)
+                    pub_sid = f"qq:{base_ps}" if raw_wxid.startswith("qq:") else base_ps
+                    pub_disp = f"[QQ] {base_ps}" if raw_wxid.startswith("qq:") else base_ps
                     pub_remark = ""
                     pub_nick = ""
                     sender_name = "我" if msg["is_send"] else (pub_sid if kind != "群聊" else _get_pseudonym(st, msg["sender_id"], "私聊"))
@@ -894,6 +955,39 @@ def run_sync(
                     sender_id = str(msg["sender_id"])
                 cur_session_label = pub_disp
 
+                rt0 = time.monotonic()
+                orig_content = msg["content"]
+                orig_vt = msg["voice_transcript"]
+                prev_list = list(ctx_win[raw_wxid])
+                if auto_tag or want_redact_cloud or cloud_mode == "drop":
+                    dc = redaction.detect_sensitive(orig_content, prev_list, red_pol, apply_redact=want_redact_cloud)
+                    dv = redaction.detect_sensitive(orig_vt, prev_list, red_pol, apply_redact=want_redact_cloud) if orig_vt else {"tags": [], "hits": {}, "text": ""}
+                    msg_tags = sorted(set(dc["tags"]) | set(dv["tags"]))
+                    clean_c = dc["text"] if want_redact_cloud else orig_content
+                    clean_vt = dv["text"] if want_redact_cloud else orig_vt
+                    h1, h2 = dc["hits"], dv["hits"]
+                else:
+                    msg_tags = []
+                    clean_c, clean_vt, h1, h2 = orig_content, orig_vt, {}, {}
+                if orig_content and orig_content not in _MEDIA_PLACEHOLDERS:
+                    ctx_win[raw_wxid].append(orig_content[:120])
+                timing_ms["scan_redact_ms"] += int((time.monotonic() - rt0) * 1000)
+
+                if msg_tags:
+                    sensitive_count += 1
+                    for tg in msg_tags:
+                        sensitive_by_tag[tg] += 1
+                hits_sum = sum(h1.values()) + sum(h2.values())
+                for d in (h1, h2):
+                    red_hit_totals.update(d)
+
+                total_scanned += 1
+                if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
+                    session_max_ts[raw_wxid] = int(msg["create_time"])
+                if cloud_mode == "drop" and msg_tags:
+                    dropped_sensitive += 1
+                    continue
+
                 if pub_sid not in session_metas:
                     session_metas[pub_sid] = {
                         "session_id": pub_sid,
@@ -904,24 +998,19 @@ def run_sync(
                         "is_pseudonym": use_pseudo,
                     }
 
-                orig_content = msg["content"]
-                orig_vt = msg["voice_transcript"]
-                clean_c, h1 = redaction.redact_text(orig_content, red_pol)
-                clean_vt, h2 = redaction.redact_text(orig_vt, red_pol)
-                hits_sum = sum(h1.values()) + sum(h2.values())
-                for d in (h1, h2):
-                    red_hit_totals.update(d)
-
-                if hits_sum > 0 and len(samples) < 12:
+                if want_redact_cloud and hits_sum > 0 and len(samples) < 12:
                     samples.append({
                         "session": pub_disp,
+                        "tags": msg_tags,
                         "before": (orig_content if orig_content != "[语音]" else orig_vt)[:120],
                         "after": (clean_c if orig_content != "[语音]" else clean_vt)[:120],
                     })
                 if clean_vt:
                     total_vt += 1
 
-                toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in ("[图片]", "[动画表情]", "[语音]", "[视频]", "[通话]")) or clean_vt else ""
+                tk0 = time.monotonic()
+                toks = tokenize(f"{clean_c} {clean_vt}".strip()) if (clean_c not in _MEDIA_PLACEHOLDERS) or clean_vt else ""
+                timing_ms["tokenize_ms"] += int((time.monotonic() - tk0) * 1000)
                 item = {
                     "session_id": pub_sid,
                     "msg_uid": msg["msg_uid"],
@@ -939,13 +1028,10 @@ def run_sync(
                     "voice_duration_sec": msg["voice_duration_sec"],
                     "tokens": toks,
                     "redaction_level": str(red_pol["level"]),
-                    "redacted_hits": hits_sum,
+                    "redacted_hits": hits_sum if want_redact_cloud else 0,
                 }
                 buffers[pub_sid].append(item)
                 session_counts[pub_disp] += 1
-                total_scanned += 1
-                if int(msg["create_time"]) > int(session_max_ts.get(raw_wxid, 0)):
-                    session_max_ts[raw_wxid] = int(msg["create_time"])
 
                 if len(buffers[pub_sid]) >= batch_size:
                     _flush(pub_sid)
@@ -995,6 +1081,7 @@ def run_sync(
             snap_ctx.cleanup()
 
     elapsed = round(time.time() - t0, 2)
+    timing_ms["total_ms"] = int(elapsed * 1000)
     summary = {
         "ok": (not cancelled_mid_run) and len(errors) == 0,
         "cancelled": cancelled_mid_run,
@@ -1003,12 +1090,18 @@ def run_sync(
         "decrypted_dir": str(dec_dir) if dec_dir else "",
         "sync_sources": sync_sources,
         "elapsed_sec": elapsed,
+        "timing_ms": timing_ms,
         "jieba_enabled": _HAS_JIEBA,
         "redaction_summary": redaction.policy_summary(red_pol),
+        "cloud_sync_mode": cloud_mode,
+        "local_storage_mode": str(red_pol.get("local_storage_mode") or "raw"),
         "sessions_matched": len(session_counts),
         "messages_scanned": total_scanned,
         "messages_expected": total_expected,
         "voice_transcripts_included": total_vt,
+        "sensitive_count": sensitive_count,
+        "sensitive_by_tag": dict(sensitive_by_tag),
+        "dropped_sensitive": dropped_sensitive,
         "batches_sent": batches_sent,
         "batches_failed": batches_failed,
         "inserted": total_inserted,
@@ -1020,6 +1113,12 @@ def run_sync(
         "media": media_summary,
         "errors": errors[:20],
     }
+    logger.log_event(
+        "error" if errors else "info",
+        "sync",
+        f"sync finished ok={summary['ok']} mode={chosen_mode} scanned={total_scanned} ins={total_inserted} upd={total_updated} skp={total_skipped} sensitive={sensitive_count} dropped={dropped_sensitive} batches={batches_sent}/{batches_failed} elapsed={elapsed}s",
+        {"timing_ms": timing_ms, "sensitive_by_tag": dict(sensitive_by_tag), "errors": errors[:5]},
+    )
 
     if cancelled_mid_run:
         summary["detail"] = f"已安全停止：扫描 {total_scanned:,} 条，已推送写入 {total_inserted:,} 条；未推进本地游标，下次同步会自动跳过已落库记录。"

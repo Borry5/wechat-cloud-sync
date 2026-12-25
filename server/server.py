@@ -450,8 +450,10 @@ def make_handler(state: AppState):
                 if not ctx:
                     return
                 t0 = time.time()
+                qs = self._query()
+                refresh = qs.get("refresh") in ("1", "true", "yes")
                 with state.lock:
-                    st = db.server_status(state.conn, state.db_path, state.media_dir)
+                    st = db.server_status(state.conn, state.db_path, state.media_dir, refresh=refresh)
                     st["require_comm_key"] = panel_auth.is_comm_key_required(state.conn)
                 self._audit(ctx["key_id"], "control", "status", None, st["messages"], True, "", t0)
                 self._reply_json(200, st)

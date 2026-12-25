@@ -423,6 +423,56 @@ class TestAssistantEndToEnd(unittest.TestCase):
         row_q = self.state.conn.execute("SELECT msg_count, me_count, display_name FROM sessions WHERE session_id='qq:123456'").fetchone()
         self.assertEqual((row_q["msg_count"], row_q["me_count"], row_q["display_name"]), (2, 1, "[QQ] QQ好友"))
 
+    def test_context_redaction_cloud_drop_and_agent_logs(self) -> None:
+        import logger
+        import qq_local
+        import redaction
+
+        # 1. Context-aware OTP + password follow-up detection
+        d1 = redaction.detect_sensitive("482910", ["帮我看下验证码多少"], {"level": "high_risk"}, apply_redact=True)
+        self.assertIn("otp", d1["tags"])
+        self.assertEqual(d1["risk"], "high")
+        self.assertIn("脱敏", d1["text"])
+        d2 = redaction.detect_sensitive("普通晚安消息", ["你好"], {"level": "high_risk"}, apply_redact=False)
+        self.assertEqual(d2["tags"], [])
+        self.assertEqual(d2["risk"], "none")
+
+        # 2. cloud_sync_mode='drop' skips sensitive messages while syncing normal ones
+        qq_json = self.base / "qq_sens.json"
+        qq_json.write_text(json.dumps({
+            "conversation": {"id": "778899", "name": "敏感测试", "type": "direct"},
+            "messages": [
+                {"timestamp": 1735689700, "is_send": False, "sender_name": "对方", "content": "验证码多少？"},
+                {"timestamp": 1735689710, "is_send": True, "sender_name": "我", "content": "482910"},
+                {"timestamp": 1735689720, "is_send": True, "sender_name": "我", "content": "明天一起吃饭吧"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        qi = qq_local.import_qq_export(qq_json, account_name="sensacct")
+        self.assertTrue(qi["ok"])
+        drop_cfg = json.loads(json.dumps(self.cfg))
+        drop_cfg["scope"]["sync_sources"] = "qq"
+        drop_cfg["local"]["decrypted_dir"] = ""
+        drop_cfg["redaction"] = {**drop_cfg.get("redaction", {}), "enabled": True, "level": "high_risk", "cloud_sync_mode": "drop", "context_detect": True, "auto_tag": True}
+        res = sync_engine.run_sync(drop_cfg, dry_run=False, full_rescan=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["dropped_sensitive"], 1)
+        self.assertIn("timing_ms", res)
+        self.assertIn("otp", res["sensitive_by_tag"])
+        cnt = self.state.conn.execute("SELECT COUNT(*) FROM messages WHERE session_id='qq:778899' AND content='482910'").fetchone()[0]
+        self.assertEqual(cnt, 0)
+
+        # 3. Structured logger scrubs API keys & filters by level
+        logger.clear_events()
+        dummy_a = "sk-wx-" + "a-DUMMYTESTKEY123456"
+        dummy_r = "sk-wx-" + "r-DUMMYSECRET123456"
+        logger.log_event("info", "cli", "ok message", {"admin_key": dummy_a})
+        logger.log_event("error", "sync", f"boom {dummy_r}")
+        errs = logger.read_events(tail=10, level="error")
+        self.assertEqual(len(errs), 1)
+        self.assertNotIn("DUMMYSECRET", errs[0]["msg"])
+        infos = logger.read_events(tail=10, component="cli")
+        self.assertEqual(infos[0]["data"]["admin_key"], "***")
+
 
 if __name__ == "__main__":
     unittest.main()

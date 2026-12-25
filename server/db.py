@@ -432,6 +432,9 @@ def upsert_batch(
     recompute_session_stats(conn, touched_sessions)
     _set_meta(conn, "last_sync_at", str(moment))
     if inserted or updated:
+        if _get_meta(conn, "cached_vt_count", "") != "" or _get_meta(conn, "cached_red_hits", "") != "":
+            # Invalidate lazy counters so background/next refresh stays exact without slow scan on write
+            _set_meta(conn, "cached_stats_dirty", "1")
         conn.execute(
             """
             INSERT INTO sync_runs(source_host, inserted, updated, skipped, redacted_hits, redaction_level, created_at)
@@ -674,6 +677,8 @@ def upsert_archive(
     recompute_session_stats(conn, touched_sessions)
     _set_meta(conn, "last_sync_at", str(moment))
     if inserted or updated:
+        if _get_meta(conn, "cached_vt_count", "") != "" or _get_meta(conn, "cached_red_hits", "") != "":
+            _set_meta(conn, "cached_stats_dirty", "1")
         host_tag = (f"{source_host[:52]} [archive]" if source_host else "[archive]")
         conn.execute(
             """
@@ -869,18 +874,71 @@ def wipe_all_data(conn: sqlite3.Connection, media_root: Path, confirm: str) -> d
     conn.execute("DELETE FROM sessions")
     conn.execute("DELETE FROM sync_runs")
     _set_meta(conn, "last_sync_at", "0")
+    _set_meta(conn, "cached_vt_count", "0")
+    _set_meta(conn, "cached_red_hits", "0")
+    _set_meta(conn, "cached_stats_dirty", "0")
     conn.commit()
     conn.execute("VACUUM")
     return {"deleted_messages": msg_cnt, "deleted_sessions": sess_cnt, "deleted_media": media_removed}
 
 
-def server_status(conn: sqlite3.Connection, db_path: Path, media_root: Path) -> dict[str, Any]:
-    sess_cnt = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
-    msg_cnt = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-    voice_cnt = int(conn.execute("SELECT COUNT(*) FROM messages WHERE (local_type & 65535) = 34").fetchone()[0])
-    trans_cnt = int(conn.execute("SELECT COUNT(*) FROM messages WHERE voice_transcript != ''").fetchone()[0])
-    red_sum = int(conn.execute("SELECT COALESCE(SUM(redacted_hits), 0) FROM messages").fetchone()[0])
+def _session_source(session_id: str) -> str:
+    return "qq" if str(session_id).startswith("qq:") else "wechat"
+
+
+def _fast_rollup(conn: sqlite3.Connection, *, exact_threshold: int = 100000, force_exact: bool = False) -> dict[str, Any]:
+    """Sub-millisecond rollup from `sessions` + `idx_msg_day`, avoiding full-table scans on huge DBs."""
+    s_agg = conn.execute(
+        """
+        SELECT COUNT(*) AS sc,
+               COALESCE(SUM(msg_count), 0) AS mc,
+               COALESCE(SUM(me_count), 0) AS mec,
+               COALESCE(SUM(voice_count), 0) AS vc
+        FROM sessions
+        """
+    ).fetchone()
+    sess_cnt = int(s_agg["sc"] or 0)
+    msg_cnt = int(s_agg["mc"] or 0)
+    me_cnt = int(s_agg["mec"] or 0)
+    voice_cnt = int(s_agg["vc"] or 0)
     rng = conn.execute("SELECT MIN(day) AS d0, MAX(day) AS d1 FROM messages").fetchone()
+    d0 = rng["d0"] or ""
+    d1 = rng["d1"] or ""
+    if force_exact or msg_cnt <= exact_threshold:
+        trans_cnt = int(conn.execute("SELECT COUNT(*) FROM messages WHERE voice_transcript != ''").fetchone()[0])
+        red_sum = int(conn.execute("SELECT COALESCE(SUM(redacted_hits), 0) FROM messages").fetchone()[0])
+        _set_meta(conn, "cached_vt_count", str(trans_cnt))
+        _set_meta(conn, "cached_red_hits", str(red_sum))
+        _set_meta(conn, "cached_stats_dirty", "0")
+        conn.commit()
+        stats_exact = True
+    else:
+        raw_vt = _get_meta(conn, "cached_vt_count", "")
+        raw_rh = _get_meta(conn, "cached_red_hits", "")
+        if raw_vt != "" and raw_rh != "":
+            trans_cnt = int(raw_vt)
+            red_sum = int(raw_rh)
+            stats_exact = _get_meta(conn, "cached_stats_dirty", "0") != "1"
+        else:
+            # Estimate quickly from voice_count & sync_runs so /control/status never times out
+            trans_cnt = voice_cnt
+            red_sum = int(conn.execute("SELECT COALESCE(SUM(redacted_hits), 0) FROM sync_runs").fetchone()[0])
+            stats_exact = False
+    return {
+        "sessions": sess_cnt,
+        "messages": msg_cnt,
+        "me_messages": me_cnt,
+        "voices": voice_cnt,
+        "voice_transcripts": trans_cnt,
+        "redacted_hits_total": red_sum,
+        "stats_exact": stats_exact,
+        "first_day": d0,
+        "last_day": d1,
+    }
+
+
+def server_status(conn: sqlite3.Connection, db_path: Path, media_root: Path, *, refresh: bool = False) -> dict[str, Any]:
+    roll = _fast_rollup(conn, force_exact=refresh)
     media_agg = conn.execute("SELECT COUNT(*) AS c, COALESCE(SUM(size_bytes), 0) AS s FROM media_objects").fetchone()
     db_bytes = db_path.stat().st_size if db_path.is_file() else 0
     wal = db_path.with_name(db_path.name + "-wal")
@@ -893,13 +951,14 @@ def server_status(conn: sqlite3.Connection, db_path: Path, media_root: Path) -> 
         for r in conn.execute("SELECT * FROM sync_runs ORDER BY created_at DESC LIMIT 8").fetchall()
     ]
     return {
-        "sessions": sess_cnt,
-        "messages": msg_cnt,
-        "voices": voice_cnt,
-        "voice_transcripts": trans_cnt,
-        "redacted_hits_total": red_sum,
-        "first_day": rng["d0"] or "",
-        "last_day": rng["d1"] or "",
+        "sessions": roll["sessions"],
+        "messages": roll["messages"],
+        "voices": roll["voices"],
+        "voice_transcripts": roll["voice_transcripts"],
+        "redacted_hits_total": roll["redacted_hits_total"],
+        "stats_exact": roll["stats_exact"],
+        "first_day": roll["first_day"],
+        "last_day": roll["last_day"],
         "last_sync_at": int(_get_meta(conn, "last_sync_at", "0")),
         "db_bytes": db_bytes,
         "media_count": int(media_agg["c"] or 0),
@@ -915,12 +974,22 @@ def server_status(conn: sqlite3.Connection, db_path: Path, media_root: Path) -> 
 # ── Query functions for MCP tools ────────────────────────────────────────────
 
 def overview(conn: sqlite3.Connection) -> dict[str, Any]:
-    sess_cnt = int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
-    msg_cnt = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-    me_cnt = int(conn.execute("SELECT COUNT(*) FROM messages WHERE is_send = 1").fetchone()[0])
-    voice_cnt = int(conn.execute("SELECT COUNT(*) FROM messages WHERE (local_type & 65535) = 34").fetchone()[0])
-    trans_cnt = int(conn.execute("SELECT COUNT(*) FROM messages WHERE voice_transcript != ''").fetchone()[0])
-    rng = conn.execute("SELECT MIN(day) AS d0, MAX(day) AS d1 FROM messages").fetchone()
+    roll = _fast_rollup(conn)
+    sess_cnt = roll["sessions"]
+    msg_cnt = roll["messages"]
+    me_cnt = roll["me_messages"]
+    voice_cnt = roll["voices"]
+    trans_cnt = roll["voice_transcripts"]
+    by_source = [
+        {"source": r["src"], "sessions": int(r["sc"]), "messages": int(r["mc"] or 0)}
+        for r in conn.execute(
+            """
+            SELECT CASE WHEN session_id LIKE 'qq:%' THEN 'qq' ELSE 'wechat' END AS src,
+                   COUNT(*) AS sc, COALESCE(SUM(msg_count), 0) AS mc
+            FROM sessions GROUP BY src ORDER BY mc DESC
+            """
+        ).fetchall()
+    ]
     by_kind = [
         {"kind": r["kind"], "sessions": int(r["sc"]), "messages": int(r["mc"] or 0)}
         for r in conn.execute(
@@ -930,6 +999,7 @@ def overview(conn: sqlite3.Connection) -> dict[str, Any]:
     top10 = [
         {
             "session_id": r["session_id"],
+            "source": _session_source(str(r["session_id"])),
             "display_name": r["display_name"],
             "kind": r["kind"],
             "msg_count": int(r["msg_count"]),
@@ -946,10 +1016,11 @@ def overview(conn: sqlite3.Connection) -> dict[str, Any]:
         "other_messages": msg_cnt - me_cnt,
         "voices": voice_cnt,
         "voice_transcripts": trans_cnt,
-        "first_day": rng["d0"] or "",
-        "last_day": rng["d1"] or "",
+        "first_day": roll["first_day"],
+        "last_day": roll["last_day"],
         "last_sync_at": int(_get_meta(conn, "last_sync_at", "0")),
         "redaction_level": get_redaction_policy(conn)["level"],
+        "by_source": by_source,
         "by_kind": by_kind,
         "top10": top10,
     }
@@ -959,6 +1030,7 @@ def list_sessions(
     conn: sqlite3.Connection,
     *,
     kind: str = "",
+    source: str = "",
     keyword: str = "",
     sort_by: str = "msg_count",
     limit: int = 50,
@@ -971,6 +1043,11 @@ def list_sessions(
     if kind:
         clauses.append("kind = ?")
         params.append(kind)
+    src = source.strip().lower()
+    if src == "qq":
+        clauses.append("session_id LIKE 'qq:%'")
+    elif src == "wechat":
+        clauses.append("session_id NOT LIKE 'qq:%'")
     if keyword:
         clauses.append("(display_name LIKE ? OR remark LIKE ? OR nick LIKE ? OR session_id LIKE ?)")
         like = f"%{keyword}%"
@@ -985,6 +1062,7 @@ def list_sessions(
     items = [
         {
             "session_id": r["session_id"],
+            "source": _session_source(str(r["session_id"])),
             "display_name": r["display_name"],
             "kind": r["kind"],
             "msg_count": int(r["msg_count"]),
@@ -1111,12 +1189,14 @@ def stats(
 
 def _row_to_msg(r: sqlite3.Row) -> dict[str, Any]:
     dt = datetime.fromtimestamp(int(r["create_time"]), tz=CN).strftime("%Y-%m-%d %H:%M:%S")
+    sid = str(r["session_id"])
     item: dict[str, Any] = {
         "msg_uid": r["msg_uid"],
-        "session_id": r["session_id"],
+        "session_id": sid,
+        "source": _session_source(sid),
         "time": dt,
         "create_time": int(r["create_time"]),
-        "sender": "我" if r["is_send"] else (r["sender_name"] or r["session_id"]),
+        "sender": "我" if r["is_send"] else (r["sender_name"] or sid),
         "is_send": bool(r["is_send"]),
         "type": r["type_name"],
         "content": r["content"],

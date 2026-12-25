@@ -47,7 +47,17 @@ try {
     Write-Warning "Optional pip install failed; assistant will auto-retry when needed."
 }
 
-Write-Host "==> [4/4] Creating Desktop shortcut..."
+Write-Host "==> [4/4] Installing CLI shim and Desktop shortcut..."
+$BinDir = "$InstallDir\bin"
+if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Force -Path $BinDir | Out-Null }
+$CliCmd = "$BinDir\wechat-sync.cmd"
+$CliText = @"
+@echo off
+chcp 65001 >nul
+"$VenvPy" "$InstallDir\assistant\cli.py" %*
+"@
+[System.IO.File]::WriteAllText($CliCmd, $CliText, (New-Object System.Text.UTF8Encoding $false))
+
 $LauncherBat = "$InstallDir\launch.bat"
 $BatText = @"
 @echo off
@@ -68,5 +78,6 @@ $Shortcut.Save()
 Write-Host ""
 Write-Host "Install complete!"
 Write-Host "  Desktop shortcut: $Desktop\WeChatCloudSync.lnk"
+Write-Host "  CLI command:      $CliCmd (add $BinDir to PATH to use 'wechat-sync' from any Agent)"
 Write-Host "  CLI start:        $VenvPy $InstallDir\assistant\cli.py ui"
 Write-Host "  Daily prompt:     $VenvPy $InstallDir\assistant\cli.py schedule-install --time 21:30"
